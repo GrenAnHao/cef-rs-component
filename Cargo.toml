@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cef-rs-core",
+    "crates/cef-rs-runtime",
+    "crates/cef-rs-helper",
+    "crates/cef-rs-ui",
+    "crates/cef-rs-component",
+]
+default-members = [
+    "crates/cef-rs-core",
+    "crates/cef-rs-runtime",
+    "crates/cef-rs-helper",
+    "crates/cef-rs-ui",
+    "crates/cef-rs-component",
+]
+
+[workspace.dependencies]
+cef-rs-core = { path = "crates/cef-rs-core" }
+cef-rs-runtime = { path = "crates/cef-rs-runtime" }
+cef-rs-ui = { path = "crates/cef-rs-ui" }
+cef = { git = "https://github.com/tauri-apps/cef-rs", rev = "7b6bf84e76e919790bd61df077e29dc4132eb5e2", default-features = false }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

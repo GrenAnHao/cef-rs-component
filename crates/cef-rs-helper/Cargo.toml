@@ -1,0 +1,15 @@
+[package]
+name = "cef-rs-helper"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Independent CEF subprocess entry for cef-rs-component"
+
+[dependencies]
+cef-rs-runtime.workspace = true
+
+[[test]]
+name = "deployment_distribution"
+path = "tests/deployment_distribution.rs"
+harness = false

@@ -1,0 +1,16 @@
+[package]
+name = "cef-rs-component"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Framework-agnostic CEF browser component facade re-exporting cef-rs-core, cef-rs-runtime, and cef-rs-ui"
+
+[features]
+# Test-only forwarding of UI/runtime frame-probe controls.
+validation = ["cef-rs-ui/validation"]
+
+[dependencies]
+cef-rs-core.workspace = true
+cef-rs-runtime.workspace = true
+cef-rs-ui.workspace = true
