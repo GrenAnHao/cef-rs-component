@@ -394,6 +394,19 @@ pub(crate) enum TaskPayload {
         request_id: cef_rs_core::host_capabilities::CookieRequestId,
         handle: ProfileHandle,
     },
+    ClearProfileCertificateExceptions {
+        request_id: cef_rs_core::host_capabilities::CookieRequestId,
+        handle: ProfileHandle,
+    },
+    CloseProfileConnections {
+        request_id: cef_rs_core::host_capabilities::CookieRequestId,
+        handle: ProfileHandle,
+    },
+    GetNavigationEntries {
+        request_id: cef_rs_core::host_capabilities::NavigationHistoryId,
+        browser: BrowserId,
+        current_only: bool,
+    },
     SetProfilePreference {
         request_id: cef_rs_core::host_capabilities::CookieRequestId,
         handle: ProfileHandle,

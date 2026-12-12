@@ -12,7 +12,9 @@ use cef_rs_core::custom_schemes::{
     CUSTOM_SCHEMES_SWITCH, CustomSchemeConfig, decode_custom_schemes_switch,
 };
 use cef_rs_core::js_bridge::{
-    MAX_EVAL_ERROR_MESSAGE_BYTES, MAX_JS_JSON_DEPTH, MAX_JS_PAYLOAD_BYTES, validate_bounded_json,
+    MAX_BINARY_IPC_BYTES, MAX_EVAL_ERROR_MESSAGE_BYTES, MAX_JS_JSON_DEPTH, MAX_JS_PAYLOAD_BYTES,
+    MAX_PRELOAD_SCRIPTS, MAX_TOTAL_PRELOAD_BYTES, PreloadScript, decode_binary_ipc_frame,
+    encode_binary_ipc_frame, validate_binary_channel, validate_bounded_json,
 };
 
 use crate::client::read_cef_string_list;
@@ -22,13 +24,17 @@ pub(crate) const EXTRA_RUNTIME_GEN: &str = "rust_cef.runtime";
 pub(crate) const EXTRA_BROWSER_LOCAL: &str = "rust_cef.browser";
 pub(crate) const EXTRA_JS_BRIDGE_ENABLED: &str = "rust_cef.js_bridge.enabled";
 pub(crate) const EXTRA_JS_BRIDGE_MAX_BYTES: &str = "rust_cef.js_bridge.max_bytes";
+pub(crate) const EXTRA_JS_BRIDGE_MAX_BINARY_BYTES: &str = "rust_cef.js_bridge.max_binary_bytes";
 pub(crate) const EXTRA_JS_BRIDGE_ORIGINS: &str = "rust_cef.js_bridge.origins";
 pub(crate) const EXTRA_JS_BRIDGE_SUBFRAMES: &str = "rust_cef.js_bridge.subframes";
 pub(crate) const EXTRA_JS_BRIDGE_LEGACY: &str = "rust_cef.js_bridge.legacy";
 pub(crate) const EXTRA_JS_REPO_CONFIG: &str = "rust_cef.js_bridge.repo_config";
+pub(crate) const EXTRA_JS_BRIDGE_PRELOADS: &str = "rust_cef.js_bridge.preloads";
 
 pub(crate) const MSG_POST_MESSAGE: &str = "rust_cef.post_message";
 pub(crate) const MSG_HOST_MESSAGE: &str = "rust_cef.host_message";
+pub(crate) const MSG_BINARY_MESSAGE: &str = "rust_cef.binary_message";
+pub(crate) const MSG_HOST_BINARY_MESSAGE: &str = "rust_cef.host_binary_message";
 pub(crate) const MSG_EVAL_REQUEST: &str = "rust_cef.eval_request";
 pub(crate) const MSG_EVAL_RESPONSE: &str = "rust_cef.eval_response";
 pub(crate) const MSG_CONTEXT_CREATED: &str = "rust_cef.context_created";
@@ -86,9 +92,12 @@ struct HelperBrowserBridge {
     allow_subframes: bool,
     legacy_binding: bool,
     max_bytes: usize,
+    max_binary_bytes: usize,
     allowed_origins: BTreeSet<String>,
     repo_config_json: Option<String>,
+    preload_scripts: Vec<PreloadScript>,
     listeners: Vec<(V8Context, V8Value)>,
+    binary_listeners: Vec<(V8Context, V8Value)>,
 }
 
 pub(crate) struct HelperRenderState {
@@ -133,11 +142,45 @@ impl HelperRenderState {
         let max_bytes = usize::try_from(max_raw)
             .unwrap_or(MAX_JS_PAYLOAD_BYTES)
             .clamp(1, MAX_JS_PAYLOAD_BYTES);
+        let max_bin_raw = info.int(Some(&CefString::from(EXTRA_JS_BRIDGE_MAX_BINARY_BYTES)));
+        let max_binary_bytes = if max_bin_raw > 0 {
+            (max_bin_raw as usize).clamp(1, MAX_BINARY_IPC_BYTES)
+        } else {
+            MAX_BINARY_IPC_BYTES
+        };
         let raw_repo =
             CefString::from(&info.string(Some(&CefString::from(EXTRA_JS_REPO_CONFIG)))).to_string();
         let repo_config_json = (!raw_repo.is_empty()
             && validate_bounded_json(&raw_repo, MAX_JS_PAYLOAD_BYTES, MAX_JS_JSON_DEPTH).is_ok())
         .then_some(raw_repo);
+        let mut preload_scripts = Vec::new();
+        let mut total_preload_bytes = 0usize;
+        if let Some(list) = info.list(Some(&CefString::from(EXTRA_JS_BRIDGE_PRELOADS))) {
+            let count = list.size().min(MAX_PRELOAD_SCRIPTS);
+            for i in 0..count {
+                let Some(dict) = list.dictionary(i) else {
+                    continue;
+                };
+                let name =
+                    CefString::from(&dict.string(Some(&CefString::from("name")))).to_string();
+                let script =
+                    CefString::from(&dict.string(Some(&CefString::from("script")))).to_string();
+                let main_frame_only = dict.bool(Some(&CefString::from("main_frame_only"))) != 0;
+                let entry = PreloadScript {
+                    name,
+                    script,
+                    main_frame_only,
+                };
+                if entry.validate().is_ok()
+                    && total_preload_bytes
+                        .checked_add(entry.script.len())
+                        .is_some_and(|n| n <= MAX_TOTAL_PRELOAD_BYTES)
+                {
+                    total_preload_bytes += entry.script.len();
+                    preload_scripts.push(entry);
+                }
+            }
+        }
         let mut allowed_origins = BTreeSet::new();
         if let Some(list) = info.list(Some(&CefString::from(EXTRA_JS_BRIDGE_ORIGINS))) {
             let count = list.size().min(64);
@@ -161,9 +204,12 @@ impl HelperRenderState {
                 allow_subframes,
                 legacy_binding,
                 max_bytes,
+                max_binary_bytes,
                 allowed_origins,
                 repo_config_json,
+                preload_scripts,
                 listeners: Vec::new(),
+                binary_listeners: Vec::new(),
             },
         );
     }
@@ -185,6 +231,16 @@ impl HelperRenderState {
                 }
             }
             entry.listeners = keep;
+
+            let mut keep_bin = Vec::with_capacity(entry.binary_listeners.len());
+            for (stored_ctx, cb) in entry.binary_listeners.drain(..) {
+                if stored_ctx.is_same(Some(context)) != 0 {
+                    dropped.push((stored_ctx, cb));
+                } else {
+                    keep_bin.push((stored_ctx, cb));
+                }
+            }
+            entry.binary_listeners = keep_bin;
         }
         drop(dropped);
     }
@@ -267,6 +323,103 @@ impl HelperRenderState {
             .map(|entry| entry.listeners.clone())
             .unwrap_or_default()
     }
+
+    fn push_binary_listener(
+        &self,
+        native_id: i32,
+        ctx: V8Context,
+        func: V8Value,
+    ) -> Result<(), &'static str> {
+        let mut guard = self.lock_browsers();
+        let Some(entry) = guard.get_mut(&native_id) else {
+            return Err("bridge not registered");
+        };
+        if entry.binary_listeners.len() >= MAX_V8_LISTENERS_PER_BROWSER {
+            return Err("too many rustCef.onBinaryMessage listeners");
+        }
+        entry.binary_listeners.push((ctx, func));
+        Ok(())
+    }
+
+    fn binary_listeners_for(&self, native_id: i32) -> Vec<(V8Context, V8Value)> {
+        self.lock_browsers()
+            .get(&native_id)
+            .map(|entry| entry.binary_listeners.clone())
+            .unwrap_or_default()
+    }
+
+    fn max_binary_bytes_for(&self, native_id: i32) -> usize {
+        self.lock_browsers()
+            .get(&native_id)
+            .map_or(MAX_BINARY_IPC_BYTES, |entry| entry.max_binary_bytes)
+    }
+
+    fn preloads_for(&self, native_id: i32) -> Vec<PreloadScript> {
+        self.lock_browsers()
+            .get(&native_id)
+            .map(|entry| entry.preload_scripts.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn extract_v8_binary_bytes(val: &V8Value, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    if val.is_array_buffer() != 0 {
+        let len = val.array_buffer_byte_length();
+        if len > max_bytes {
+            return Err("binary payload exceeds max_binary_bytes");
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let ptr = val.array_buffer_data();
+        if ptr.is_null() {
+            return Err("ArrayBuffer backing store is null");
+        }
+        // SAFETY: V8 guarantees `array_buffer_data()` is valid for `len` bytes during handler call.
+        let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+        return Ok(slice.to_vec());
+    }
+    if val.is_object() != 0 {
+        let buf_key = CefString::from("buffer");
+        if let Some(buf) = val.value_bykey(Some(&buf_key))
+            && buf.is_array_buffer() != 0
+        {
+            let total_len = buf.array_buffer_byte_length();
+            let offset_val = val.value_bykey(Some(&CefString::from("byteOffset")));
+            let length_val = val.value_bykey(Some(&CefString::from("byteLength")));
+            let offset = offset_val
+                .as_ref()
+                .filter(|v| v.is_uint() != 0 || v.is_int() != 0)
+                .map_or(0usize, |v| v.uint_value() as usize);
+            let slice_len = length_val
+                .as_ref()
+                .filter(|v| v.is_uint() != 0 || v.is_int() != 0)
+                .map_or(total_len.saturating_sub(offset), |v| {
+                    v.uint_value() as usize
+                });
+            if slice_len > max_bytes {
+                return Err("binary payload exceeds max_binary_bytes");
+            }
+            let Some(end) = offset.checked_add(slice_len) else {
+                return Err("TypedArray slice overflow");
+            };
+            if end > total_len {
+                return Err("TypedArray slice out of bounds");
+            }
+            if slice_len == 0 {
+                return Ok(Vec::new());
+            }
+            let ptr = buf.array_buffer_data();
+            if ptr.is_null() {
+                return Err("TypedArray backing buffer is null");
+            }
+            // SAFETY: checked `offset + slice_len <= total_len` on live V8 ArrayBuffer.
+            let slice =
+                unsafe { std::slice::from_raw_parts(ptr.cast::<u8>().add(offset), slice_len) };
+            return Ok(slice.to_vec());
+        }
+    }
+    Err("second argument must be an ArrayBuffer or TypedArray")
 }
 
 pub(crate) fn build_helper_app(args: &[OsString]) -> App {
@@ -426,6 +579,121 @@ wrap_v8_handler! {
                     }
                     1
                 }
+                "postBinary" => {
+                    if args.len() != 2 {
+                        if let Some(ex) = exception {
+                            ex.try_set("rustCef.postBinary requires (channel, ArrayBuffer|TypedArray)");
+                        }
+                        return 1;
+                    }
+                    let Some(ch_val) = args[0].as_ref().filter(|v| v.is_string() != 0) else {
+                        if let Some(ex) = exception {
+                            ex.try_set("rustCef.postBinary channel must be a string");
+                        }
+                        return 1;
+                    };
+                    let channel = CefString::from(&ch_val.string_value()).to_string();
+                    if !validate_binary_channel(&channel) {
+                        if let Some(ex) = exception {
+                            ex.try_set("rustCef.postBinary invalid channel name");
+                        }
+                        return 1;
+                    }
+                    let Some(data_val) = args[1].as_ref() else {
+                        if let Some(ex) = exception {
+                            ex.try_set("rustCef.postBinary missing binary payload");
+                        }
+                        return 1;
+                    };
+                    let max_bin = self.state.max_binary_bytes_for(self.native_id);
+                    let payload = match extract_v8_binary_bytes(data_val, max_bin) {
+                        Ok(bytes) => bytes,
+                        Err(msg) => {
+                            if let Some(ex) = exception {
+                                ex.try_set(msg);
+                            }
+                            return 1;
+                        }
+                    };
+                    let Ok(encoded) = encode_binary_ipc_frame(
+                        runtime_gen,
+                        browser_local,
+                        &channel,
+                        &payload,
+                        max_bin,
+                    ) else {
+                        if let Some(ex) = exception {
+                            ex.try_set("rustCef.postBinary failed to encode frame");
+                        }
+                        return 1;
+                    };
+                    let Some(builder) = shared_process_message_builder_create(
+                        Some(&CefString::from(MSG_BINARY_MESSAGE)),
+                        encoded.len(),
+                    ) else {
+                        if let Some(ex) = exception {
+                            ex.try_set("failed to allocate shared memory IPC message");
+                        }
+                        return 1;
+                    };
+                    if builder.is_valid() == 0 || builder.size() < encoded.len() {
+                        if let Some(ex) = exception {
+                            ex.try_set("shared memory IPC region unavailable");
+                        }
+                        return 1;
+                    }
+                    let dst = builder.memory();
+                    if dst.is_null() {
+                        if let Some(ex) = exception {
+                            ex.try_set("shared memory IPC pointer is null");
+                        }
+                        return 1;
+                    }
+                    // SAFETY: `builder` allocated at least `encoded.len()` writable shared bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            encoded.as_ptr(),
+                            dst.cast::<u8>(),
+                            encoded.len(),
+                        );
+                    }
+                    if let Some(mut msg) = builder.build() {
+                        frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                    }
+                    if let Some(out) = retval {
+                        *out = v8_value_create_bool(1);
+                    }
+                    1
+                }
+                "onBinaryMessage" => {
+                    if args.len() != 1 {
+                        if let Some(ex) = exception {
+                            ex.try_set(
+                                "rustCef.onBinaryMessage requires exactly 1 callback function",
+                            );
+                        }
+                        return 1;
+                    }
+                    let Some(func) = args[0].as_ref().filter(|v| v.is_function() != 0) else {
+                        if let Some(ex) = exception {
+                            ex.try_set("rustCef.onBinaryMessage argument must be a function");
+                        }
+                        return 1;
+                    };
+                    if let Err(msg) =
+                        self.state
+                            .push_binary_listener(self.native_id, ctx, func.clone())
+                    {
+                        if let Some(ex) = exception {
+                            ex.try_set(msg);
+                        }
+                        return 1;
+                    }
+                    if let Some(out) = retval {
+                        *out = v8_value_create_bool(1);
+                    }
+                    1
+                }
                 _ => 0,
             }
         }
@@ -490,12 +758,24 @@ wrap_render_process_handler! {
             );
             let post_name = CefString::from("postMessage");
             let on_name = CefString::from("onMessage");
+            let post_bin_name = CefString::from("postBinary");
+            let on_bin_name = CefString::from("onBinaryMessage");
             if let Some(mut post_fn) = v8_value_create_function(Some(&post_name), Some(&mut handler))
             {
                 bridge_obj.set_value_bykey(Some(&post_name), Some(&mut post_fn), ro);
             }
             if let Some(mut on_fn) = v8_value_create_function(Some(&on_name), Some(&mut handler)) {
                 bridge_obj.set_value_bykey(Some(&on_name), Some(&mut on_fn), ro);
+            }
+            if let Some(mut post_bin_fn) =
+                v8_value_create_function(Some(&post_bin_name), Some(&mut handler))
+            {
+                bridge_obj.set_value_bykey(Some(&post_bin_name), Some(&mut post_bin_fn), ro);
+            }
+            if let Some(mut on_bin_fn) =
+                v8_value_create_function(Some(&on_bin_name), Some(&mut handler))
+            {
+                bridge_obj.set_value_bykey(Some(&on_bin_name), Some(&mut on_bin_fn), ro);
             }
             global.set_value_bykey(Some(&CefString::from("rustCef")), Some(&mut bridge_obj), ro);
             let bootstrap_script = crate::jsb_bridge_js::bootstrap_js_with_config(
@@ -511,6 +791,22 @@ wrap_render_process_handler! {
                 Some(&mut eval_ret),
                 Some(&mut eval_exc),
             );
+            let is_main = frame.is_main() != 0;
+            for preload in self.state.preloads_for(native_id) {
+                if preload.main_frame_only && !is_main {
+                    continue;
+                }
+                let source_url = format!("rust-cef://preload/{}", preload.name);
+                let mut pre_ret: Option<V8Value> = None;
+                let mut pre_exc: Option<V8Exception> = None;
+                let _ = context.eval(
+                    Some(&CefString::from(preload.script.as_str())),
+                    Some(&CefString::from(source_url.as_str())),
+                    1,
+                    Some(&mut pre_ret),
+                    Some(&mut pre_exc),
+                );
+            }
         }
 
         fn on_context_released(
@@ -662,6 +958,86 @@ wrap_render_process_handler! {
             };
             let native_id = browser.identifier();
             let msg_name = CefString::from(&message.name()).to_string();
+            if msg_name == MSG_HOST_BINARY_MESSAGE {
+                let Some(region) = message.shared_memory_region() else {
+                    return 1;
+                };
+                if region.is_valid() == 0 || region.memory().is_null() {
+                    return 1;
+                }
+                let Some((runtime_gen, browser_local, _, _, allow_subframes, _, _)) =
+                    self.state.frame_bridge_config(native_id, frame)
+                else {
+                    return 1;
+                };
+                let max_bin = self.state.max_binary_bytes_for(native_id);
+                // SAFETY: `region` is valid and immutable for the lifetime of this callback.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(region.memory().cast::<u8>(), region.size())
+                };
+                let Ok(decoded) = decode_binary_ipc_frame(raw, max_bin) else {
+                    return 1;
+                };
+                if decoded.runtime_gen != runtime_gen || decoded.browser_local != browser_local {
+                    return 1;
+                }
+                let channel = decoded.channel.to_owned();
+                let mut payload_buf = decoded.payload.to_vec();
+                if allow_subframes {
+                    for (mut listener_ctx, listener_fn) in
+                        self.state.binary_listeners_for(native_id)
+                    {
+                        if listener_ctx.is_valid() == 0 {
+                            continue;
+                        }
+                        let Some(l_frame) = listener_ctx.frame() else {
+                            continue;
+                        };
+                        if self.state.is_frame_bridge_permitted(native_id, &l_frame).is_none() {
+                            continue;
+                        }
+                        let _guard = ContextEntryGuard::enter(listener_ctx.clone());
+                        let (Some(ch_v8), Some(ab_v8)) = (
+                            v8_value_create_string(Some(&CefString::from(channel.as_str()))),
+                            v8_value_create_array_buffer_with_copy(
+                                payload_buf.as_mut_ptr(),
+                                payload_buf.len(),
+                            ),
+                        ) else {
+                            continue;
+                        };
+                        let _ = listener_fn.execute_function_with_context(
+                            Some(&mut listener_ctx),
+                            None,
+                            Some(&[Some(ch_v8), Some(ab_v8)]),
+                        );
+                    }
+                } else {
+                    let Some(mut ctx) = frame.v8_context() else {
+                        return 1;
+                    };
+                    let _guard = ContextEntryGuard::enter(ctx.clone());
+                    for (listener_ctx, listener_fn) in self.state.binary_listeners_for(native_id) {
+                        if listener_ctx.is_same(Some(&mut ctx)) != 0 {
+                            let (Some(ch_v8), Some(ab_v8)) = (
+                                v8_value_create_string(Some(&CefString::from(channel.as_str()))),
+                                v8_value_create_array_buffer_with_copy(
+                                    payload_buf.as_mut_ptr(),
+                                    payload_buf.len(),
+                                ),
+                            ) else {
+                                continue;
+                            };
+                            let _ = listener_fn.execute_function_with_context(
+                                Some(&mut ctx),
+                                None,
+                                Some(&[Some(ch_v8), Some(ab_v8)]),
+                            );
+                        }
+                    }
+                }
+                return 1;
+            }
             let Some(args) = message.argument_list() else {
                 return 0;
             };

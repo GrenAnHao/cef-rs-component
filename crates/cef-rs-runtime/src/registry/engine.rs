@@ -318,6 +318,16 @@ impl BrowserEngine for NativeBrowserEngine<'_> {
                     &payload_json,
                 )?;
             }
+            BrowserCommand::PostBinaryMessage { channel, payload } => {
+                crate::js_bridge_native::send_post_binary_message(
+                    self.browser,
+                    self.native,
+                    self.audit,
+                    self.client_state,
+                    &channel,
+                    &payload,
+                )?;
+            }
             BrowserCommand::FinishOutboundDrag(finish) => {
                 let (done, native_drag) = self.registry.outbound_drags.complete(finish)?;
                 self.registry.clear_osr_drag_active(self.browser);

@@ -44,12 +44,12 @@ pub use cef_rs_runtime::{
     CookieMutationStatus, CookieMutationTicket, CookieVisitStatus, CookieVisitTicket,
     DEFAULT_FRAME_TEXT_MAX_BYTES, FindDiagnostics, FrameTextError, FrameTextKind,
     JsRepositoryMethodStyle, JsRepositoryObjectDescriptor, JsRepositoryPropertyDescriptor,
-    JsRepositorySettings, MAX_FRAME_TEXT_BYTES, PdfExportStatus, PdfExportTicket,
-    ProfileActionStatus, ProfileActionTicket, ProfileSchemeTicket, RuntimeBrowserBridge,
-    SourceViewDiagnostics, SpellingConfig, SpellingFailure, SpellingStatus,
-    UrlRequestAuthChallenge, UrlRequestAuthResolver, UrlRequestState, UrlRequestTicket, app,
-    attachment, client, executor, frame_text, headless_cdp, pdf_export, profile_cookies,
-    profile_paths, registry, win32_menu,
+    JsRepositorySettings, MAX_FRAME_TEXT_BYTES, NavigationHistoryStatus, NavigationHistoryTicket,
+    PdfExportStatus, PdfExportTicket, ProfileActionStatus, ProfileActionTicket,
+    ProfileSchemeTicket, RuntimeBrowserBridge, SourceViewDiagnostics, SpellingConfig,
+    SpellingFailure, SpellingStatus, UrlRequestAuthChallenge, UrlRequestAuthResolver,
+    UrlRequestState, UrlRequestTicket, app, attachment, client, executor, frame_text, headless_cdp,
+    navigation_history, pdf_export, profile_cookies, profile_paths, registry, win32_menu,
 };
 
 /// Non-default test-only surface forwarded from `cef-rs-ui` for explicit validation builds.

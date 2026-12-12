@@ -121,6 +121,10 @@ pub enum BrowserCommand {
     PostJsMessage {
         payload_json: String,
     },
+    PostBinaryMessage {
+        channel: String,
+        payload: Vec<u8>,
+    },
     FinishOutboundDrag(OutboundDragFinish),
     FinishOsrDrag(OsrDragFinish),
     SetAccessibilityState(CefFeatureState),
@@ -195,6 +199,11 @@ impl std::fmt::Debug for BrowserCommand {
             Self::PostJsMessage { payload_json } => f
                 .debug_struct("PostJsMessage")
                 .field("payload_bytes", &payload_json.len())
+                .finish(),
+            Self::PostBinaryMessage { channel, payload } => f
+                .debug_struct("PostBinaryMessage")
+                .field("channel", channel)
+                .field("payload_bytes", &payload.len())
                 .finish(),
             Self::FinishOutboundDrag(finish) => {
                 f.debug_tuple("FinishOutboundDrag").field(finish).finish()
@@ -402,6 +411,11 @@ pub enum BrowserEvent {
         origin: String,
         payload_json: String,
     },
+    BinaryMessageReceived {
+        origin: String,
+        channel: String,
+        payload: Vec<u8>,
+    },
     EvalCompleted {
         id: EvalRequestId,
         outcome: EvalOutcome,
@@ -569,6 +583,16 @@ impl std::fmt::Debug for BrowserEvent {
                 .debug_struct("JsMessageReceived")
                 .field("origin", origin)
                 .field("payload_bytes", &payload_json.len())
+                .finish(),
+            Self::BinaryMessageReceived {
+                origin,
+                channel,
+                payload,
+            } => f
+                .debug_struct("BinaryMessageReceived")
+                .field("origin", origin)
+                .field("channel", channel)
+                .field("payload_bytes", &payload.len())
                 .finish(),
             Self::EvalCompleted { id, outcome } => f
                 .debug_struct("EvalCompleted")

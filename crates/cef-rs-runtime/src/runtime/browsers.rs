@@ -1,6 +1,36 @@
 use super::*;
 
 impl Runtime {
+    pub fn get_navigation_entries(
+        &self,
+        browser: BrowserId,
+        current_only: bool,
+    ) -> Result<crate::NavigationHistoryTicket, cef_rs_core::host_capabilities::HostCapabilityError>
+    {
+        use cef_rs_core::host_capabilities::HostCapabilityError;
+        self.ensure_capability_active(browser)?;
+        if !self.registry.snapshot(browser).is_ready() {
+            return Err(HostCapabilityError::NotReady);
+        }
+        let ticket = self.registry.nav_history.reserve()?;
+        let request_id = ticket.request_id();
+        if self
+            .executor
+            .post(TaskPayload::GetNavigationEntries {
+                request_id,
+                browser,
+                current_only,
+            })
+            .is_err()
+        {
+            self.registry
+                .nav_history
+                .rollback(request_id, HostCapabilityError::PostFailed);
+            return Err(HostCapabilityError::PostFailed);
+        }
+        Ok(ticket)
+    }
+
     pub fn print_to_pdf(
         &self,
         browser: BrowserId,

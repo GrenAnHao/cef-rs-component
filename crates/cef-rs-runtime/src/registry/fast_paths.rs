@@ -466,6 +466,7 @@ pub(super) fn should_buffer_view_event(event: &BrowserEvent) -> bool {
         BrowserEvent::StartOutboundDrag(_)
         | BrowserEvent::OutboundDragCursorChanged(_)
         | BrowserEvent::JsMessageReceived { .. }
+        | BrowserEvent::BinaryMessageReceived { .. }
         | BrowserEvent::EvalCompleted { .. }
         | BrowserEvent::AccessibilityTreeUpdated { .. }
         | BrowserEvent::CaptureFailed(_)

@@ -196,6 +196,7 @@ impl UiRegistry {
             + self.lock_evals().pending_count()
             + self.host_requests.pending_count()
             + self.pdf_exports.pending_count()
+            + self.nav_history.pending()
             + self.headless_cdp.active_registrations()
             + self.outbound_drags.pending_count()
             + self.url_requests().map_or(0, |u| u.pending_count())
@@ -274,6 +275,7 @@ impl UiRegistry {
         self.headless_cdp.detach_all(on_ui);
         self.frame_texts.cancel_all();
         self.pdf_exports.close_all();
+        self.nav_history.close();
         if let Some(urls) = self.url_requests() {
             urls.drain_on_ui(on_ui);
         }

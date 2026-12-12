@@ -734,6 +734,24 @@ impl Runtime {
         self.profile_cookies.clear_http_auth_credentials(profile)
     }
 
+    pub fn clear_profile_certificate_exceptions(
+        &self,
+        profile: ProfileHandle,
+    ) -> Result<crate::ProfileActionTicket, cef_rs_core::host_capabilities::HostCapabilityError>
+    {
+        self.ensure_cookies_ready()?;
+        self.profile_cookies.clear_certificate_exceptions(profile)
+    }
+
+    pub fn close_profile_connections(
+        &self,
+        profile: ProfileHandle,
+    ) -> Result<crate::ProfileActionTicket, cef_rs_core::host_capabilities::HostCapabilityError>
+    {
+        self.ensure_cookies_ready()?;
+        self.profile_cookies.close_all_connections(profile)
+    }
+
     pub fn set_profile_preference(
         &self,
         profile: ProfileHandle,

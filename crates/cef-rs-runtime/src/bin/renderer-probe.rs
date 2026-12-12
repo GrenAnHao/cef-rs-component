@@ -834,7 +834,8 @@ mod windows {
                 | BrowserEvent::ResourceResponseObserved(_)
                 | BrowserEvent::ResourceLoadCompleted(_)
                 | BrowserEvent::GpuCaptureRecovered
-                | BrowserEvent::GpuCaptureRecoveryFailed { .. } => {}
+                | BrowserEvent::GpuCaptureRecoveryFailed { .. }
+                | BrowserEvent::BinaryMessageReceived { .. } => {}
             }
             if state.created.saturating_add(state.closed) > 0 {
                 // Lifecycle transitions are counted, never replayed from a log:

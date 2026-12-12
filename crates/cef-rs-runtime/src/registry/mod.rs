@@ -261,6 +261,7 @@ pub(crate) struct UiRegistry {
     pub(crate) popups: Arc<crate::popup_window::PopupLedger>,
     pub(crate) host_requests: Arc<crate::host_requests::HostRequestManager>,
     pub(crate) pdf_exports: Arc<crate::pdf_export::PdfExportRegistry>,
+    pub(crate) nav_history: crate::navigation_history::NavigationHistoryRegistry,
     pub(crate) headless_cdp: Arc<crate::headless_cdp::HeadlessCdpManager>,
     pub(crate) outbound_drags: Arc<crate::outbound_drag::OutboundDragManager>,
     pub(crate) frame_texts: Arc<crate::frame_text::FrameTextLedger>,

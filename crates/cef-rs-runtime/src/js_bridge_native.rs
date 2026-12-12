@@ -10,8 +10,10 @@ use cef_rs_core::contracts::{
     MAX_DOM_IDENTIFIER_BYTES, MAX_EXCEPTION_SOURCE_BYTES, MAX_FRAME_ID_BYTES, truncate_utf8_bytes,
 };
 use cef_rs_core::js_bridge::{
-    EvalError, EvalOutcome, EvalRequestId, JsFrameScope, MAX_EVAL_ERROR_MESSAGE_BYTES,
-    MAX_JS_JSON_DEPTH, MAX_JS_PAYLOAD_BYTES, validate_bounded_json, validate_script,
+    EvalError, EvalOutcome, EvalRequestId, JsFrameScope, MAX_BINARY_IPC_BYTES,
+    MAX_EVAL_ERROR_MESSAGE_BYTES, MAX_JS_JSON_DEPTH, MAX_JS_PAYLOAD_BYTES, MAX_PRELOAD_SCRIPTS,
+    decode_binary_ipc_frame, encode_binary_ipc_frame, validate_binary_channel,
+    validate_bounded_json, validate_script,
 };
 use cef_rs_core::ports::{
     BrowserEvent, EXT_EVENT_FOCUSED_NODE, EXT_EVENT_UNCAUGHT_EXCEPTION, EXT_EVENT_V8_CONTEXT,
@@ -22,9 +24,10 @@ use crate::client::BrowserClientState;
 use crate::executor::NativeAudit;
 use crate::helper_app::{
     EXTRA_BROWSER_LOCAL, EXTRA_JS_BRIDGE_ENABLED, EXTRA_JS_BRIDGE_LEGACY,
-    EXTRA_JS_BRIDGE_MAX_BYTES, EXTRA_JS_BRIDGE_ORIGINS, EXTRA_JS_BRIDGE_SUBFRAMES,
-    EXTRA_JS_REPO_CONFIG, EXTRA_RUNTIME_GEN, MSG_CONTEXT_CREATED, MSG_CONTEXT_RELEASED,
-    MSG_EVAL_REQUEST, MSG_EVAL_RESPONSE, MSG_FOCUSED_NODE_CHANGED, MSG_HOST_MESSAGE,
+    EXTRA_JS_BRIDGE_MAX_BINARY_BYTES, EXTRA_JS_BRIDGE_MAX_BYTES, EXTRA_JS_BRIDGE_ORIGINS,
+    EXTRA_JS_BRIDGE_PRELOADS, EXTRA_JS_BRIDGE_SUBFRAMES, EXTRA_JS_REPO_CONFIG, EXTRA_RUNTIME_GEN,
+    MSG_BINARY_MESSAGE, MSG_CONTEXT_CREATED, MSG_CONTEXT_RELEASED, MSG_EVAL_REQUEST,
+    MSG_EVAL_RESPONSE, MSG_FOCUSED_NODE_CHANGED, MSG_HOST_BINARY_MESSAGE, MSG_HOST_MESSAGE,
     MSG_POST_MESSAGE, MSG_UNCAUGHT_EXCEPTION,
 };
 use crate::policy::CompiledPolicy;
@@ -122,6 +125,11 @@ pub(crate) enum RendererIpcAction {
         origin: String,
         payload_json: String,
     },
+    BinaryMessage {
+        origin: String,
+        channel: String,
+        payload: Vec<u8>,
+    },
     EvalResponse {
         id: EvalRequestId,
         outcome: EvalOutcome,
@@ -214,6 +222,49 @@ pub(crate) fn build_browser_extra_info(
     )
     .unwrap_or(MAX_JS_PAYLOAD_BYTES as i32);
     dict.set_int(Some(&CefString::from(EXTRA_JS_BRIDGE_MAX_BYTES)), max_bytes);
+    let max_bin = i32::try_from(options.js_bridge.max_binary_bytes.min(MAX_BINARY_IPC_BYTES))
+        .unwrap_or(MAX_BINARY_IPC_BYTES as i32);
+    dict.set_int(
+        Some(&CefString::from(EXTRA_JS_BRIDGE_MAX_BINARY_BYTES)),
+        max_bin,
+    );
+    if enabled
+        && !options.js_bridge.preload_scripts.is_empty()
+        && let Some(pre_list) = list_value_create()
+    {
+        let mut idx = 0usize;
+        for preload in options
+            .js_bridge
+            .preload_scripts
+            .iter()
+            .take(MAX_PRELOAD_SCRIPTS)
+        {
+            if preload.validate().is_ok()
+                && let Some(mut item) = dictionary_value_create()
+            {
+                item.set_string(
+                    Some(&CefString::from("name")),
+                    Some(&CefString::from(preload.name.as_str())),
+                );
+                item.set_string(
+                    Some(&CefString::from("script")),
+                    Some(&CefString::from(preload.script.as_str())),
+                );
+                item.set_bool(
+                    Some(&CefString::from("main_frame_only")),
+                    i32::from(preload.main_frame_only),
+                );
+                pre_list.set_dictionary(idx, Some(&mut item));
+                idx += 1;
+            }
+        }
+        if idx > 0 {
+            dict.set_list(
+                Some(&CefString::from(EXTRA_JS_BRIDGE_PRELOADS)),
+                Some(&mut pre_list.clone()),
+            );
+        }
+    }
     if let Some(list) = list_value_create() {
         for (idx, origin) in permitted.iter().enumerate() {
             list.set_string(idx, Some(&CefString::from(origin.as_str())));
@@ -358,6 +409,68 @@ pub(crate) fn send_post_js_message(
     Ok(())
 }
 
+pub(crate) fn send_post_binary_message(
+    browser: BrowserId,
+    native: &Browser,
+    audit: &NativeAudit,
+    state: Option<&BrowserClientState>,
+    channel: &str,
+    payload: &[u8],
+) -> Result<(), EngineError> {
+    let client = state.ok_or(EngineError::Closed)?;
+    if !client.options.js_bridge.enabled {
+        return Err(EngineError::PolicyDenied);
+    }
+    if !validate_binary_channel(channel)
+        || payload.len() > client.options.js_bridge.max_binary_bytes
+    {
+        return Err(EngineError::InvalidRequest);
+    }
+    let frame = resolve_verified_frame(native, audit, &JsFrameScope::MainFrame)
+        .ok_or(EngineError::NotReady)?;
+    let url = CefString::from(&frame.url()).to_string();
+    let origin = client
+        .policy
+        .rules
+        .canonical_origin_for(&url)
+        .ok_or(EngineError::PolicyDenied)?;
+    let permitted = allowed_bridge_origins(&client.options, &client.policy.rules);
+    if !origin_is_bridge_permitted(&permitted, &origin) {
+        return Err(EngineError::PolicyDenied);
+    }
+    let encoded = encode_binary_ipc_frame(
+        browser.runtime().value(),
+        browser.local(),
+        channel,
+        payload,
+        client.options.js_bridge.max_binary_bytes,
+    )
+    .map_err(|_| EngineError::InvalidRequest)?;
+    let Some(builder) = shared_process_message_builder_create(
+        Some(&CefString::from(MSG_HOST_BINARY_MESSAGE)),
+        encoded.len(),
+    ) else {
+        return Err(EngineError::Backend { code: None });
+    };
+    if builder.is_valid() == 0 || builder.size() < encoded.len() || builder.memory().is_null() {
+        return Err(EngineError::Backend { code: None });
+    }
+    // SAFETY: `builder` allocated at least `encoded.len()` writable shared bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            encoded.as_ptr(),
+            builder.memory().cast::<u8>(),
+            encoded.len(),
+        );
+    }
+    let Some(mut msg) = builder.build() else {
+        return Err(EngineError::Backend { code: None });
+    };
+    audit.record();
+    frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+    Ok(())
+}
+
 pub(crate) fn send_eval_request(
     browser: BrowserId,
     native: &Browser,
@@ -406,6 +519,42 @@ pub(crate) fn parse_renderer_process_message(
     message: &ProcessMessage,
 ) -> Option<RendererIpcAction> {
     let name = CefString::from(&message.name()).to_string();
+    if name == MSG_BINARY_MESSAGE {
+        if !state.options.js_bridge.enabled {
+            return None;
+        }
+        let region = message.shared_memory_region()?;
+        if region.is_valid() == 0 || region.memory().is_null() {
+            return None;
+        }
+        let frame = frame?;
+        if frame.is_valid() == 0
+            || (frame.is_main() == 0 && !state.policy.js_bridge_allow_subframes())
+        {
+            return None;
+        }
+        let current_url = CefString::from(&frame.url()).to_string();
+        let actual_origin = state.policy.rules.canonical_origin_for(&current_url)?;
+        let permitted = allowed_bridge_origins(&state.options, &state.policy.rules);
+        if !origin_is_bridge_permitted(&permitted, &actual_origin) {
+            return None;
+        }
+        // SAFETY: `region` is valid for `region.size()` bytes during this callback.
+        let raw =
+            unsafe { std::slice::from_raw_parts(region.memory().cast::<u8>(), region.size()) };
+        let decoded =
+            decode_binary_ipc_frame(raw, state.options.js_bridge.max_binary_bytes).ok()?;
+        if decoded.runtime_gen != expected_browser.runtime().value()
+            || decoded.browser_local != expected_browser.local()
+        {
+            return None;
+        }
+        return Some(RendererIpcAction::BinaryMessage {
+            origin: actual_origin,
+            channel: decoded.channel.to_owned(),
+            payload: decoded.payload.to_vec(),
+        });
+    }
     let args = message.argument_list()?;
     match name.as_str() {
         MSG_POST_MESSAGE => {

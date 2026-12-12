@@ -980,6 +980,35 @@ impl UiRegistry {
                     cookies.run_clear_http_auth(on_ui, request_id, handle);
                 }
             }
+            TaskPayload::ClearProfileCertificateExceptions { request_id, handle } => {
+                if let Some(cookies) = self.profile_cookies.get().and_then(Weak::upgrade) {
+                    cookies.run_clear_certificate_exceptions(on_ui, request_id, handle);
+                }
+            }
+            TaskPayload::CloseProfileConnections { request_id, handle } => {
+                if let Some(cookies) = self.profile_cookies.get().and_then(Weak::upgrade) {
+                    cookies.run_close_all_connections(on_ui, request_id, handle);
+                }
+            }
+            TaskPayload::GetNavigationEntries {
+                request_id,
+                browser,
+                current_only,
+            } => {
+                let native = if on_ui {
+                    self.ready_browser_native(browser)
+                } else {
+                    None
+                };
+                self.nav_history.run_query(
+                    on_ui,
+                    request_id,
+                    current_only,
+                    native,
+                    &self.audit,
+                    &self.ui,
+                );
+            }
             TaskPayload::SetProfilePreference {
                 request_id,
                 handle,

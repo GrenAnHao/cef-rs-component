@@ -380,6 +380,40 @@ impl ProfileCookieRegistry {
         Ok(ProfileActionTicket { request_id, state })
     }
 
+    pub(crate) fn clear_certificate_exceptions(
+        &self,
+        profile: ProfileHandle,
+    ) -> Result<ProfileActionTicket, HostCapabilityError> {
+        let request_id = self.begin_request(profile)?;
+        let state = self.post_with_state(
+            request_id,
+            &self.actions,
+            ProfileActionStatus::Pending,
+            TaskPayload::ClearProfileCertificateExceptions {
+                request_id,
+                handle: profile,
+            },
+        )?;
+        Ok(ProfileActionTicket { request_id, state })
+    }
+
+    pub(crate) fn close_all_connections(
+        &self,
+        profile: ProfileHandle,
+    ) -> Result<ProfileActionTicket, HostCapabilityError> {
+        let request_id = self.begin_request(profile)?;
+        let state = self.post_with_state(
+            request_id,
+            &self.actions,
+            ProfileActionStatus::Pending,
+            TaskPayload::CloseProfileConnections {
+                request_id,
+                handle: profile,
+            },
+        )?;
+        Ok(ProfileActionTicket { request_id, state })
+    }
+
     pub(crate) fn set_preference(
         &self,
         profile: ProfileHandle,
@@ -667,6 +701,90 @@ impl ProfileCookieRegistry {
         let mut cb = ProfileCompletionCallback::new(collector);
         self.audit.record();
         context.clear_http_auth_credentials(Some(&mut cb));
+        drop(cb);
+        drop(context);
+    }
+
+    pub(crate) fn run_clear_certificate_exceptions(
+        &self,
+        on_ui: bool,
+        request_id: CookieRequestId,
+        handle: ProfileHandle,
+    ) {
+        let mut guard = PendingCounterGuard::new(self.pending.clone());
+        let state = lock(&self.actions)
+            .remove(&request_id)
+            .unwrap_or_else(|| Arc::new(Mutex::new(ProfileActionStatus::Pending)));
+        let fail = |guard: &mut PendingCounterGuard, err: HostCapabilityError| {
+            *lock(&state) = ProfileActionStatus::Failed {
+                request_id,
+                error: err,
+            };
+            guard.release();
+            let _ = self.ui.wake();
+        };
+        if !on_ui {
+            fail(&mut guard, HostCapabilityError::Cancelled);
+            return;
+        }
+        let context = match self.ready_context(handle) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                fail(&mut guard, err);
+                return;
+            }
+        };
+        let collector = Arc::new(Mutex::new(ProfileActionCollector {
+            request_id,
+            out: state,
+            guard: Some(guard),
+            ui: self.ui.clone(),
+        }));
+        let mut cb = ProfileCompletionCallback::new(collector);
+        self.audit.record();
+        context.clear_certificate_exceptions(Some(&mut cb));
+        drop(cb);
+        drop(context);
+    }
+
+    pub(crate) fn run_close_all_connections(
+        &self,
+        on_ui: bool,
+        request_id: CookieRequestId,
+        handle: ProfileHandle,
+    ) {
+        let mut guard = PendingCounterGuard::new(self.pending.clone());
+        let state = lock(&self.actions)
+            .remove(&request_id)
+            .unwrap_or_else(|| Arc::new(Mutex::new(ProfileActionStatus::Pending)));
+        let fail = |guard: &mut PendingCounterGuard, err: HostCapabilityError| {
+            *lock(&state) = ProfileActionStatus::Failed {
+                request_id,
+                error: err,
+            };
+            guard.release();
+            let _ = self.ui.wake();
+        };
+        if !on_ui {
+            fail(&mut guard, HostCapabilityError::Cancelled);
+            return;
+        }
+        let context = match self.ready_context(handle) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                fail(&mut guard, err);
+                return;
+            }
+        };
+        let collector = Arc::new(Mutex::new(ProfileActionCollector {
+            request_id,
+            out: state,
+            guard: Some(guard),
+            ui: self.ui.clone(),
+        }));
+        let mut cb = ProfileCompletionCallback::new(collector);
+        self.audit.record();
+        context.close_all_connections(Some(&mut cb));
         drop(cb);
         drop(context);
     }

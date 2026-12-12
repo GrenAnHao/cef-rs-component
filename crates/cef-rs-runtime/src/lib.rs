@@ -36,6 +36,10 @@ mod host_requests;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub use headless_cdp::CdpDiagnostics;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub mod navigation_history;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub use navigation_history::{NavigationHistoryStatus, NavigationHistoryTicket};
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub mod pdf_export;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub use pdf_export::{PdfExportStatus, PdfExportTicket};

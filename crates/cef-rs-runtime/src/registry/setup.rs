@@ -36,6 +36,7 @@ impl UiRegistry {
             popups: crate::popup_window::PopupLedger::new(),
             host_requests: crate::host_requests::HostRequestManager::new(),
             pdf_exports: crate::pdf_export::PdfExportRegistry::new(),
+            nav_history: crate::navigation_history::NavigationHistoryRegistry::new(),
             headless_cdp: crate::headless_cdp::HeadlessCdpManager::new(),
             outbound_drags: crate::outbound_drag::OutboundDragManager::new(),
             frame_texts: crate::frame_text::FrameTextLedger::new(),

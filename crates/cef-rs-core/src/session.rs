@@ -155,6 +155,16 @@ impl Session {
                 )
                 .map_err(|_| EngineError::InvalidRequest)?;
             }
+            BrowserCommand::PostBinaryMessage { channel, payload } => {
+                if !self.config.options.js_bridge.enabled {
+                    return Err(EngineError::PolicyDenied);
+                }
+                if !crate::js_bridge::validate_binary_channel(channel)
+                    || payload.len() > self.config.options.js_bridge.max_binary_bytes
+                {
+                    return Err(EngineError::InvalidRequest);
+                }
+            }
             BrowserCommand::FinishOutboundDrag(finish) => {
                 if finish.drag_id.browser != self.snapshot.browser {
                     return Err(EngineError::WrongRuntime);

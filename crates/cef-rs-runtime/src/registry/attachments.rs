@@ -260,6 +260,7 @@ impl UiRegistry {
             && self.lock_evals().pending_count() == 0
             && self.host_requests.is_clear()
             && self.pdf_exports.pending_count() == 0
+            && self.nav_history.pending() == 0
             && self.headless_cdp.active_registrations() == 0
             && self.outbound_drags.is_clear()
             && self.url_requests().is_none_or(|u| u.is_clear());

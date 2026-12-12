@@ -15,6 +15,176 @@ pub const DEFAULT_EVAL_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_EVAL_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_EVAL_ERROR_MESSAGE_BYTES: usize = 512;
 
+pub const MAX_PRELOAD_SCRIPTS: usize = 8;
+pub const MAX_PRELOAD_SCRIPT_NAME_BYTES: usize = 64;
+pub const MAX_PRELOAD_SCRIPT_BYTES: usize = 64 * 1024;
+pub const MAX_TOTAL_PRELOAD_BYTES: usize = 256 * 1024;
+
+pub const MAX_BINARY_IPC_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BINARY_CHANNEL_BYTES: usize = 64;
+pub const BINARY_IPC_HEADER_BYTES: usize = 24;
+
+/// Origin-gated document-start preload script evaluated in V8 `OnContextCreated`
+/// immediately after `window.rustCef` initialization and before page scripts run.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreloadScript {
+    pub name: String,
+    pub script: String,
+    pub main_frame_only: bool,
+}
+
+impl PreloadScript {
+    #[must_use]
+    pub fn new(name: impl Into<String>, script: impl Into<String>, main_frame_only: bool) -> Self {
+        Self {
+            name: name.into(),
+            script: script.into(),
+            main_frame_only,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CreateError> {
+        if self.name.is_empty()
+            || self.name.len() > MAX_PRELOAD_SCRIPT_NAME_BYTES
+            || !self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(CreateError::InvalidOptions);
+        }
+        if self.script.trim().is_empty()
+            || self.script.len() > MAX_PRELOAD_SCRIPT_BYTES
+            || self.script.contains('\0')
+        {
+            return Err(CreateError::InvalidOptions);
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for PreloadScript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreloadScript")
+            .field("name", &self.name)
+            .field("script_bytes", &self.script.len())
+            .field("main_frame_only", &self.main_frame_only)
+            .finish()
+    }
+}
+
+/// Validates a binary IPC channel identifier (bounded ASCII `[a-zA-Z0-9._:-]`).
+#[must_use]
+pub fn validate_binary_channel(channel: &str) -> bool {
+    !channel.is_empty()
+        && channel.len() <= MAX_BINARY_CHANNEL_BYTES
+        && channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryIpcError {
+    InvalidChannel,
+    PayloadTooLarge,
+    MalformedFrame,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedBinaryIpcFrame<'a> {
+    pub runtime_gen: u64,
+    pub browser_local: u64,
+    pub channel: &'a str,
+    pub payload: &'a [u8],
+}
+
+/// Encodes a binary IPC frame for zero-copy `CefSharedProcessMessageBuilder` transport:
+/// `[u64 runtime_gen LE][u64 browser_local LE][u32 channel_len LE][u32 payload_len LE][channel][payload]`.
+pub fn encode_binary_ipc_frame(
+    runtime_gen: u64,
+    browser_local: u64,
+    channel: &str,
+    payload: &[u8],
+    max_payload_bytes: usize,
+) -> Result<Vec<u8>, BinaryIpcError> {
+    if !validate_binary_channel(channel) {
+        return Err(BinaryIpcError::InvalidChannel);
+    }
+    let cap = max_payload_bytes.min(MAX_BINARY_IPC_BYTES);
+    if payload.len() > cap {
+        return Err(BinaryIpcError::PayloadTooLarge);
+    }
+    let total = BINARY_IPC_HEADER_BYTES
+        .checked_add(channel.len())
+        .and_then(|n| n.checked_add(payload.len()))
+        .ok_or(BinaryIpcError::PayloadTooLarge)?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&runtime_gen.to_le_bytes());
+    out.extend_from_slice(&browser_local.to_le_bytes());
+    out.extend_from_slice(&(channel.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(channel.as_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Decodes and validates a binary IPC frame from shared memory bytes.
+pub fn decode_binary_ipc_frame(
+    raw: &[u8],
+    max_payload_bytes: usize,
+) -> Result<DecodedBinaryIpcFrame<'_>, BinaryIpcError> {
+    if raw.len() < BINARY_IPC_HEADER_BYTES {
+        return Err(BinaryIpcError::MalformedFrame);
+    }
+    let runtime_gen = u64::from_le_bytes(
+        raw[0..8]
+            .try_into()
+            .map_err(|_| BinaryIpcError::MalformedFrame)?,
+    );
+    let browser_local = u64::from_le_bytes(
+        raw[8..16]
+            .try_into()
+            .map_err(|_| BinaryIpcError::MalformedFrame)?,
+    );
+    let channel_len = u32::from_le_bytes(
+        raw[16..20]
+            .try_into()
+            .map_err(|_| BinaryIpcError::MalformedFrame)?,
+    ) as usize;
+    let payload_len = u32::from_le_bytes(
+        raw[20..24]
+            .try_into()
+            .map_err(|_| BinaryIpcError::MalformedFrame)?,
+    ) as usize;
+    if channel_len == 0 || channel_len > MAX_BINARY_CHANNEL_BYTES {
+        return Err(BinaryIpcError::InvalidChannel);
+    }
+    let cap = max_payload_bytes.min(MAX_BINARY_IPC_BYTES);
+    if payload_len > cap {
+        return Err(BinaryIpcError::PayloadTooLarge);
+    }
+    let ch_end = BINARY_IPC_HEADER_BYTES
+        .checked_add(channel_len)
+        .ok_or(BinaryIpcError::MalformedFrame)?;
+    let total = ch_end
+        .checked_add(payload_len)
+        .ok_or(BinaryIpcError::MalformedFrame)?;
+    if raw.len() < total {
+        return Err(BinaryIpcError::MalformedFrame);
+    }
+    let channel = std::str::from_utf8(&raw[BINARY_IPC_HEADER_BYTES..ch_end])
+        .map_err(|_| BinaryIpcError::InvalidChannel)?;
+    if !validate_binary_channel(channel) {
+        return Err(BinaryIpcError::InvalidChannel);
+    }
+    Ok(DecodedBinaryIpcFrame {
+        runtime_gen,
+        browser_local,
+        channel,
+        payload: &raw[ch_end..total],
+    })
+}
+
 /// Explicit opt-in configuration for per-browser cross-process JS bridging.
 /// Disabled by default: when `enabled == false`, no V8 bridge object is injected
 /// into any frame and bidirectional `postMessage` is rejected.
@@ -24,6 +194,10 @@ pub struct JsBridgeConfig {
     pub allowed_origins: Vec<String>,
     pub max_message_bytes: usize,
     pub max_pending_evals: usize,
+    /// Maximum binary IPC frame size in bytes (capped at `MAX_BINARY_IPC_BYTES`, default 4 MiB).
+    pub max_binary_bytes: usize,
+    /// Document-start preload scripts evaluated in allowed origins immediately after `window.rustCef`.
+    pub preload_scripts: Vec<PreloadScript>,
 }
 
 impl Default for JsBridgeConfig {
@@ -33,6 +207,8 @@ impl Default for JsBridgeConfig {
             allowed_origins: Vec::new(),
             max_message_bytes: MAX_JS_PAYLOAD_BYTES,
             max_pending_evals: MAX_PENDING_EVALS_PER_BROWSER,
+            max_binary_bytes: MAX_BINARY_IPC_BYTES,
+            preload_scripts: Vec::new(),
         }
     }
 }
@@ -45,6 +221,9 @@ impl JsBridgeConfig {
         if self.max_pending_evals == 0 || self.max_pending_evals > MAX_PENDING_EVALS_PER_BROWSER {
             return Err(CreateError::InvalidOptions);
         }
+        if self.max_binary_bytes == 0 || self.max_binary_bytes > MAX_BINARY_IPC_BYTES {
+            return Err(CreateError::InvalidOptions);
+        }
         if self.allowed_origins.len() > 64 {
             return Err(CreateError::InvalidOptions);
         }
@@ -53,6 +232,19 @@ impl JsBridgeConfig {
                 || origin.len() > 512
                 || origin.bytes().any(|b| b < 0x20 || b == 0x7f)
             {
+                return Err(CreateError::InvalidOptions);
+            }
+        }
+        if self.preload_scripts.len() > MAX_PRELOAD_SCRIPTS {
+            return Err(CreateError::InvalidOptions);
+        }
+        let mut total_preload = 0usize;
+        for preload in &self.preload_scripts {
+            preload.validate()?;
+            total_preload = total_preload
+                .checked_add(preload.script.len())
+                .ok_or(CreateError::InvalidOptions)?;
+            if total_preload > MAX_TOTAL_PRELOAD_BYTES {
                 return Err(CreateError::InvalidOptions);
             }
         }
@@ -693,5 +885,50 @@ mod tests {
         let formatted_err = format!("{err:?}");
         assert!(!formatted_err.contains("SECRET_STACK_DETAIL"));
         assert!(formatted_err.contains("message_bytes"));
+    }
+
+    #[test]
+    fn preload_script_validation_and_redaction_enforce_bounds() {
+        let ok = PreloadScript::new("host-sdk.js", "window.__SDK__ = { secret: '123' };", true);
+        assert_eq!(ok.validate(), Ok(()));
+        let dbg = format!("{ok:?}");
+        assert!(!dbg.contains("secret"));
+        assert!(dbg.contains("host-sdk.js"));
+
+        assert!(PreloadScript::new("../evil", "1", true).validate().is_err());
+        assert!(PreloadScript::new("empty", "   ", true).validate().is_err());
+        assert!(PreloadScript::new("nul", "a\0b", true).validate().is_err());
+
+        let mut cfg = JsBridgeConfig::default();
+        for i in 0..=MAX_PRELOAD_SCRIPTS {
+            cfg.preload_scripts
+                .push(PreloadScript::new(format!("s{i}"), "1;", true));
+        }
+        assert_eq!(cfg.validate(), Err(CreateError::InvalidOptions));
+    }
+
+    #[test]
+    fn binary_ipc_codec_round_trips_and_rejects_bad_frames() {
+        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42];
+        let encoded =
+            encode_binary_ipc_frame(7, 99, "audio.pcm:v1", &payload, MAX_BINARY_IPC_BYTES).unwrap();
+        let decoded = decode_binary_ipc_frame(&encoded, MAX_BINARY_IPC_BYTES).unwrap();
+        assert_eq!(decoded.runtime_gen, 7);
+        assert_eq!(decoded.browser_local, 99);
+        assert_eq!(decoded.channel, "audio.pcm:v1");
+        assert_eq!(decoded.payload, payload.as_slice());
+
+        assert_eq!(
+            encode_binary_ipc_frame(1, 1, "bad channel!", &[], MAX_BINARY_IPC_BYTES),
+            Err(BinaryIpcError::InvalidChannel)
+        );
+        assert_eq!(
+            encode_binary_ipc_frame(1, 1, "ok", &[0u8; 16], 8),
+            Err(BinaryIpcError::PayloadTooLarge)
+        );
+        assert_eq!(
+            decode_binary_ipc_frame(&encoded[..10], MAX_BINARY_IPC_BYTES),
+            Err(BinaryIpcError::MalformedFrame)
+        );
     }
 }

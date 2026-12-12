@@ -738,7 +738,8 @@ mod windows {
                 | BrowserEvent::ResourceResponseObserved(_)
                 | BrowserEvent::ResourceLoadCompleted(_)
                 | BrowserEvent::GpuCaptureRecovered
-                | BrowserEvent::GpuCaptureRecoveryFailed { .. } => None,
+                | BrowserEvent::GpuCaptureRecoveryFailed { .. }
+                | BrowserEvent::BinaryMessageReceived { .. } => None,
                 BrowserEvent::CloseCancelled => {
                     state.record_error("unexpected CloseCancelled event");
                     None

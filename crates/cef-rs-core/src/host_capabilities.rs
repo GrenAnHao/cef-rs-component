@@ -469,6 +469,24 @@ pub struct CertificateErrorRequest {
     pub is_self_signed: bool,
 }
 
+pub const MAX_NAVIGATION_ENTRIES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NavigationHistoryId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavigationEntryInfo {
+    pub url: String,
+    pub original_url: String,
+    pub display_url: String,
+    pub title: String,
+    pub http_status_code: i32,
+    pub transition_type: u32,
+    pub has_post_data: bool,
+    pub is_current: bool,
+    pub is_valid: bool,
+}
+
 pub const MAX_PROXY_SETTING_BYTES: usize = 1024;
 
 /// Strictly validated runtime proxy configuration applied to a CEF `RequestContext`

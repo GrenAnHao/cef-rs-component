@@ -221,6 +221,40 @@ impl UiRegistry {
                 }
                 1
             }
+            crate::js_bridge_native::RendererIpcAction::BinaryMessage {
+                origin,
+                channel,
+                payload,
+            } => {
+                let event = BrowserEvent::BinaryMessageReceived {
+                    origin,
+                    channel,
+                    payload,
+                };
+                let accepted = {
+                    let mut state = self.lock();
+                    if state.draining {
+                        false
+                    } else if let Some(entry) = state.browsers.get_mut(&browser)
+                        && !entry.cleanup_started
+                        && entry.session.snapshot().state == SessionState::Alive
+                    {
+                        if entry.js_messages.len() >= MAX_JS_MESSAGE_QUEUE_PER_BROWSER {
+                            self.js_messages_dropped.fetch_add(1, Ordering::Relaxed);
+                            false
+                        } else {
+                            entry.js_messages.push_back(event.clone());
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if accepted {
+                    self.emit(browser, event);
+                }
+                1
+            }
             crate::js_bridge_native::RendererIpcAction::EvalResponse { id, outcome } => {
                 let expected_epoch = {
                     let state = self.lock();

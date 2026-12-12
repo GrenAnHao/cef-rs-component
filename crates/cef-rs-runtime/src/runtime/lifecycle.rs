@@ -437,6 +437,7 @@ impl Runtime {
         let on_ui = cef::currently_on(cef::ThreadId::UI) != 0;
         self.registry.release_all_refs(on_ui);
         self.registry.pdf_exports.close_all();
+        self.registry.nav_history.close();
         self.flushes.close();
         self.profile_cookies.close();
         self.url_requests.clear_auth_resolver();
