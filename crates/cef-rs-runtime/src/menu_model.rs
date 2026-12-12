@@ -225,7 +225,7 @@ pub(super) unsafe fn read_native_utf16(
         return Err(CopyError::LabelBudget);
     }
     if raw.str_.is_null()
-        || (raw.str_ as usize) % std::mem::align_of::<u16>() != 0
+        || !(raw.str_ as usize).is_multiple_of(std::mem::align_of::<u16>())
         || raw.length > isize::MAX as usize / 2
     {
         return Err(CopyError::InvalidTextView);

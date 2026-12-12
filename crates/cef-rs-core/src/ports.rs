@@ -136,6 +136,9 @@ pub enum BrowserCommand {
         y_dip: f32,
     },
     DragTarget(InboundDragCommand),
+    /// Rebuilds the OSR D3D11 capture device and shared texture pool after a GPU
+    /// device-loss (`DXGI_ERROR_DEVICE_REMOVED`) fault and forces a fresh repaint.
+    RecoverGpuCapture,
 }
 
 impl std::fmt::Debug for BrowserCommand {
@@ -214,6 +217,7 @@ impl std::fmt::Debug for BrowserCommand {
                 .field("y_dip", y_dip)
                 .finish(),
             Self::DragTarget(cmd) => f.debug_tuple("DragTarget").field(cmd).finish(),
+            Self::RecoverGpuCapture => f.write_str("RecoverGpuCapture"),
         }
     }
 }
@@ -411,6 +415,10 @@ pub enum BrowserEvent {
     Unresponsive,
     Responsive,
     CaptureFailed(EngineError),
+    GpuCaptureRecovered,
+    GpuCaptureRecoveryFailed {
+        code: Option<i32>,
+    },
     StartOutboundDrag(OutboundDragStart),
     OutboundDragCursorChanged(DragOperationMask),
     AccessibilityTreeUpdated {
@@ -579,6 +587,11 @@ impl std::fmt::Debug for BrowserEvent {
             Self::Unresponsive => f.write_str("Unresponsive"),
             Self::Responsive => f.write_str("Responsive"),
             Self::CaptureFailed(err) => f.debug_tuple("CaptureFailed").field(err).finish(),
+            Self::GpuCaptureRecovered => f.write_str("GpuCaptureRecovered"),
+            Self::GpuCaptureRecoveryFailed { code } => f
+                .debug_struct("GpuCaptureRecoveryFailed")
+                .field("code", code)
+                .finish(),
             Self::StartOutboundDrag(start) => {
                 f.debug_tuple("StartOutboundDrag").field(start).finish()
             }
@@ -914,6 +927,12 @@ impl SharedTextureLease {
 #[derive(Clone, Debug)]
 pub struct D3d12NamedExport {
     pub texture_name: Arc<str>,
+    /// Optional shared producer acquire fence (`ID3D11Fence` / `ID3D12Fence`) signaled
+    /// on the producer D3D11 queue once the copy into `texture_name` completes, so the
+    /// D3D12 consumer can execute a GPU-side `CommandQueue::Wait` without blocking the
+    /// CEF UI thread on the CPU.
+    pub acquire_fence_name: Option<Arc<str>>,
+    pub acquire_fence_value: u64,
     pub release_fence_name: Arc<str>,
     pub release_fence_value: u64,
     pub adapter_luid: Option<(i32, u32)>,
@@ -931,11 +950,20 @@ impl D3d12NamedExport {
     ) -> Self {
         Self {
             texture_name,
+            acquire_fence_name: None,
+            acquire_fence_value: 0,
             release_fence_name,
             release_fence_value,
             adapter_luid,
             pushed_release_value,
         }
+    }
+
+    #[must_use]
+    pub fn with_acquire_fence(mut self, name: Arc<str>, value: u64) -> Self {
+        self.acquire_fence_name = Some(name);
+        self.acquire_fence_value = value;
+        self
     }
 
     /// Marks that the consumer has handed this texture + release fence value
@@ -1209,10 +1237,58 @@ pub trait NavigationPolicy: Send + Sync {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    Lifecycle,
+    Capture,
+    GpuRecovery,
+    Renderer,
+    Policy,
+    Network,
+    Download,
+    JsBridge,
+    Other,
+}
+
+pub const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiagnosticEvent {
     pub browser: Option<BrowserId>,
+    pub level: DiagnosticLevel,
+    pub kind: DiagnosticKind,
     pub code: Option<i32>,
+    pub message: String,
     pub observed_at: Instant,
+}
+
+impl DiagnosticEvent {
+    #[must_use]
+    pub fn new(
+        browser: Option<BrowserId>,
+        level: DiagnosticLevel,
+        kind: DiagnosticKind,
+        code: Option<i32>,
+        message: impl AsRef<str>,
+    ) -> Self {
+        Self {
+            browser,
+            level,
+            kind,
+            code,
+            message: crate::contracts::truncate_utf8_bytes(
+                message.as_ref(),
+                MAX_DIAGNOSTIC_MESSAGE_BYTES,
+            ),
+            observed_at: Instant::now(),
+        }
+    }
 }
 
 pub trait DiagnosticsSink: Send + Sync {

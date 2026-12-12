@@ -237,10 +237,10 @@ impl InputEvent {
                 if len > MAX_INPUT_TEXT_UTF16 {
                     return Err(EngineError::InvalidRequest);
                 }
-                if let InputKind::ReplaceText { replacement, .. } = &self.kind {
-                    if !valid_range(*replacement, MAX_INPUT_RANGE_UTF16) {
-                        return Err(EngineError::InvalidRequest);
-                    }
+                if let InputKind::ReplaceText { replacement, .. } = &self.kind
+                    && !valid_range(*replacement, MAX_INPUT_RANGE_UTF16)
+                {
+                    return Err(EngineError::InvalidRequest);
                 }
                 if let InputKind::ImeSet {
                     selection,

@@ -533,11 +533,11 @@ impl SourceViews {
                 self.data_failure(id, &d, SourceFailure::Close(e.clone()));
                 error.get_or_insert(e);
             }
-            if let Some(registry) = d.scope.registry().upgrade() {
-                if let Err(e) = registry.menu_wake() {
-                    self.data_failure(id, &d, SourceFailure::Wake(e.clone()));
-                    error.get_or_insert(e);
-                }
+            if let Some(registry) = d.scope.registry().upgrade()
+                && let Err(e) = registry.menu_wake()
+            {
+                self.data_failure(id, &d, SourceFailure::Wake(e.clone()));
+                error.get_or_insert(e);
             }
         }
         error.map_or(Ok(()), Err)

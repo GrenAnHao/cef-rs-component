@@ -323,9 +323,7 @@ fn parse_http(value: &str) -> Option<Url> {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    if authority(value).is_none() {
-        return None;
-    }
+    authority(value)?;
     let parsed = Url::parse(value).ok()?;
     if parsed.cannot_be_a_base() || parsed.host_str().is_none() || has_credentials(value, &parsed) {
         return None;

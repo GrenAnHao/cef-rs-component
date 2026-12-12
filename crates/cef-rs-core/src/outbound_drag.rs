@@ -404,23 +404,22 @@ impl DraggedPayload {
         if self.is_empty() {
             return Err(EngineError::InvalidRequest);
         }
-        if let Some(text) = &self.text {
-            if text.is_empty() || text.len() > MAX_DRAG_TEXT_BYTES {
-                return Err(EngineError::InvalidRequest);
-            }
+        if let Some(text) = &self.text
+            && (text.is_empty() || text.len() > MAX_DRAG_TEXT_BYTES)
+        {
+            return Err(EngineError::InvalidRequest);
         }
-        if let Some(html) = &self.html {
-            if html.is_empty() || html.len() > MAX_DRAG_HTML_BYTES {
-                return Err(EngineError::InvalidRequest);
-            }
+        if let Some(html) = &self.html
+            && (html.is_empty() || html.len() > MAX_DRAG_HTML_BYTES)
+        {
+            return Err(EngineError::InvalidRequest);
         }
-        if let Some(url) = &self.url {
-            if url.is_empty()
+        if let Some(url) = &self.url
+            && (url.is_empty()
                 || url.len() > MAX_DRAG_URL_BYTES
-                || url.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
-            {
-                return Err(EngineError::InvalidRequest);
-            }
+                || url.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n'))
+        {
+            return Err(EngineError::InvalidRequest);
         }
         if self.file_paths.len() > MAX_DRAG_FILE_PATHS {
             return Err(EngineError::InvalidRequest);

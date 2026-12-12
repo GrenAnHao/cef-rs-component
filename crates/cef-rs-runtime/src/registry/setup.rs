@@ -67,9 +67,31 @@ impl UiRegistry {
             view_events: Mutex::new(BTreeMap::new()),
             js_messages_dropped: AtomicU64::new(0),
             audit,
+            diagnostics: Mutex::new(None),
             windowless_rendering_enabled: AtomicBool::new(true),
             target_adapter_luid: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn set_diagnostics_sink(
+        &self,
+        sink: Option<Arc<dyn cef_rs_core::ports::DiagnosticsSink>>,
+    ) {
+        *self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
+    }
+
+    pub(crate) fn record_diagnostic(&self, event: cef_rs_core::ports::DiagnosticEvent) {
+        let sink = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink.record(event);
+        }
     }
 
     pub(crate) fn set_windowless_rendering_enabled(&self, enabled: bool) {

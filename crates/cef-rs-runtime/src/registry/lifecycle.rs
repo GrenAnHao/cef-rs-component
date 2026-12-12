@@ -573,10 +573,9 @@ impl UiRegistry {
             if was_alive
                 && (entry.input.as_ref().is_some_and(|input| input.admitted > 0)
                     || !entry.input_outstanding.is_empty())
+                && let Some(executor) = self.executor()
             {
-                if let Some(executor) = self.executor() {
-                    let _ = Self::queue_reset(browser, entry, &executor, InputResetReason::Closing);
-                }
+                let _ = Self::queue_reset(browser, entry, &executor, InputResetReason::Closing);
             }
             match entry.close_mode {
                 Some(CloseMode::Force) => {}

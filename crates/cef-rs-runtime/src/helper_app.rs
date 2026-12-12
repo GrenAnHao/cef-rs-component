@@ -202,6 +202,7 @@ impl HelperRenderState {
             .map(|(rt, br, max_bytes, origin, _, _, _)| (rt, br, max_bytes, origin))
     }
 
+    #[allow(clippy::type_complexity)]
     fn frame_bridge_config(
         &self,
         native_id: i32,

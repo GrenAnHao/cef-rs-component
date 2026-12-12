@@ -293,10 +293,10 @@ fn normalize_rows<T>(
         // separator adjacency. Admission already charged them to raw limits.
         cleaned.push(row);
     }
-    if let Some(index) = cleaned.iter().rposition(visible) {
-        if separator(&cleaned[index]) {
-            cleaned.remove(index);
-        }
+    if let Some(index) = cleaned.iter().rposition(visible)
+        && separator(&cleaned[index])
+    {
+        cleaned.remove(index);
     }
     *rows = cleaned;
 }

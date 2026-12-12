@@ -276,10 +276,7 @@ impl UrlRequestManager {
     pub(crate) fn request_cancel(&self, id: UrlRequestId, executor: &Arc<Executor>) -> bool {
         let marked = {
             let mut ledger = lock(&self.ledger);
-            if !ledger.mark_cancelling(id) {
-                return false;
-            }
-            true
+            ledger.mark_cancelling(id)
         };
         if let Some(entry) = lock(&self.entries).get_mut(&id) {
             entry.cancel_requested = true;
@@ -509,9 +506,7 @@ impl UrlRequestManager {
         let mut cancel_target = None;
         let state_cell = {
             let mut entries = lock(&self.entries);
-            let Some(entry) = entries.get_mut(&id) else {
-                return None;
-            };
+            let entry = entries.get_mut(&id)?;
             if let Some(url) = observed_url
                 && !url.is_empty()
                 && ((entry.stop_on_redirect && url != entry.initial_url)
@@ -552,9 +547,7 @@ impl UrlRequestManager {
         let mut cancel_target = None;
         let state_cell = {
             let mut entries = lock(&self.entries);
-            let Some(entry) = entries.get_mut(&id) else {
-                return None;
-            };
+            let entry = entries.get_mut(&id)?;
             if entry.policy_denied || entry.too_large || entry.cancel_requested {
                 return None;
             }
@@ -606,9 +599,7 @@ impl UrlRequestManager {
     ) -> Option<(String, RedactedSecret)> {
         let should_try = {
             let mut entries = lock(&self.entries);
-            let Some(entry) = entries.get_mut(&id) else {
-                return None;
-            };
+            let entry = entries.get_mut(&id)?;
             if entry.auth_attempted || entry.cancel_requested {
                 return None;
             }
@@ -622,6 +613,7 @@ impl UrlRequestManager {
         resolver(challenge)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_request_complete(
         &self,
         id: UrlRequestId,

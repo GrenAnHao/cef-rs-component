@@ -166,10 +166,15 @@ pub fn copy_bgra_aperture(
 
 /// Converts RGBA to BGRA in place-adjacent form.
 pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) -> bool {
-    if src.len() != dst.len() || src.len() % 4 != 0 {
+    if src.len() != dst.len() || !src.len().is_multiple_of(4) {
         return false;
     }
-    for (chunk_in, chunk_out) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (chunk_in, chunk_out) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
         chunk_out[0] = chunk_in[2];
         chunk_out[1] = chunk_in[1];
         chunk_out[2] = chunk_in[0];

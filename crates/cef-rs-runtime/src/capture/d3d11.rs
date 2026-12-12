@@ -53,8 +53,8 @@ use windows::{
             },
             Direct3D11::{
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FENCE_FLAG_NONE, D3D11_FENCE_FLAG_SHARED,
-                D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FENCE_FLAG_SHARED, D3D11_MAP_READ,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED,
                 D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
                 D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
                 D3D11CreateDevice, ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext,
@@ -227,6 +227,7 @@ struct SharedSlot {
     keyed_mutex: Option<IDXGIKeyedMutex>,
     shared_name: Option<Arc<str>>,
     pushed_release_value: Arc<AtomicU64>,
+    ready_fence_value: u64,
     handle: Arc<OwnedSharedHandle>,
     keepalive: Arc<()>,
     bytes: u64,
@@ -299,6 +300,8 @@ pub(crate) struct D3d11Capture {
     context: Option<ID3D11DeviceContext>,
     context4: Option<ID3D11DeviceContext4>,
     ready_fence: Option<ID3D11Fence>,
+    ready_fence_handle: Option<OwnedSharedHandle>,
+    ready_fence_name: Option<Arc<str>>,
     ready_fence_seq: u64,
     open_mode: OpenHandleMode,
     /// One slot per `SurfaceKind`; rebuilt only when coded size/format changes.
@@ -314,6 +317,7 @@ impl D3d11Capture {
     /// Creates the hardware receive device. There is deliberately no WARP or
     /// software fallback: a `D3d11Required` endpoint fails instead.
     #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub(crate) fn new(owner_thread: u64) -> Result<Self, CaptureFault> {
         Self::new_with_options(owner_thread, None, SharedTextureExportMode::D3d11KeyedMutex)
     }
@@ -380,57 +384,78 @@ impl D3d11Capture {
         let (device, device1, context, adapter_luid) =
             create_hardware_d3d11_device_for_luid(target_adapter_luid)?;
         let mut shared_rings = [SharedTextureRing::new(), SharedTextureRing::new()];
-        let (device5, context4, ready_fence) = match export_mode {
-            SharedTextureExportMode::D3d11KeyedMutex => (None, None, None),
-            SharedTextureExportMode::D3d12NamedFence => {
-                let device5: ID3D11Device5 = device.cast().map_err(|error| {
-                    native_fault(CaptureFailureKind::DeviceCreation, error.code())
-                })?;
-                let context4: ID3D11DeviceContext4 = context.cast().map_err(|error| {
-                    native_fault(CaptureFailureKind::DeviceCreation, error.code())
-                })?;
-                let mut ready_fence: Option<ID3D11Fence> = None;
-                unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut ready_fence) }
-                    .map_err(|error| {
+        let (device5, context4, ready_fence, ready_fence_handle, ready_fence_name) =
+            match export_mode {
+                SharedTextureExportMode::D3d11KeyedMutex => (None, None, None, None, None),
+                SharedTextureExportMode::D3d12NamedFence => {
+                    let device5: ID3D11Device5 = device.cast().map_err(|error| {
                         native_fault(CaptureFailureKind::DeviceCreation, error.code())
                     })?;
-                let ready_fence = ready_fence.ok_or_else(|| {
-                    native_fault(
-                        CaptureFailureKind::DeviceCreation,
-                        windows::Win32::Foundation::E_FAIL,
-                    )
-                })?;
-                let pid = std::process::id();
-                for (ring_idx, ring) in shared_rings.iter_mut().enumerate() {
-                    let mut release_fence: Option<ID3D11Fence> = None;
-                    unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut release_fence) }
+                    let context4: ID3D11DeviceContext4 = context.cast().map_err(|error| {
+                        native_fault(CaptureFailureKind::DeviceCreation, error.code())
+                    })?;
+                    let mut ready_fence: Option<ID3D11Fence> = None;
+                    unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut ready_fence) }
                         .map_err(|error| {
                             native_fault(CaptureFailureKind::DeviceCreation, error.code())
                         })?;
-                    let release_fence = release_fence.ok_or_else(|| {
+                    let ready_fence = ready_fence.ok_or_else(|| {
                         native_fault(
                             CaptureFailureKind::DeviceCreation,
                             windows::Win32::Foundation::E_FAIL,
                         )
                     })?;
-                    let fence_name =
-                        format!("Local\\cef-rs-fence-{pid}-{}-{ring_idx}", ring.pool_id);
-                    let hstring = HSTRING::from(&fence_name);
-                    let raw =
-                        unsafe { release_fence.CreateSharedHandle(None, GENERIC_ALL.0, &hstring) }
-                            .map_err(|error| {
-                                native_fault(CaptureFailureKind::DeviceCreation, error.code())
-                            })?;
-                    ring.release_fence = Some(release_fence);
-                    ring.release_fence_handle = Some(OwnedSharedHandle::new_nt(
-                        raw,
-                        Arc::new(AtomicUsize::new(0)),
-                    ));
-                    ring.release_fence_name = Some(Arc::from(fence_name));
+                    let pid = std::process::id();
+                    let ready_name =
+                        format!("Local\\cef-rs-ready-{pid}-{}", shared_rings[0].pool_id);
+                    let ready_hstring = HSTRING::from(&ready_name);
+                    let ready_raw = unsafe {
+                        ready_fence.CreateSharedHandle(None, GENERIC_ALL.0, &ready_hstring)
+                    }
+                    .map_err(|error| {
+                        native_fault(CaptureFailureKind::DeviceCreation, error.code())
+                    })?;
+                    let ready_handle =
+                        OwnedSharedHandle::new_nt(ready_raw, Arc::new(AtomicUsize::new(0)));
+                    for (ring_idx, ring) in shared_rings.iter_mut().enumerate() {
+                        let mut release_fence: Option<ID3D11Fence> = None;
+                        unsafe {
+                            device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut release_fence)
+                        }
+                        .map_err(|error| {
+                            native_fault(CaptureFailureKind::DeviceCreation, error.code())
+                        })?;
+                        let release_fence = release_fence.ok_or_else(|| {
+                            native_fault(
+                                CaptureFailureKind::DeviceCreation,
+                                windows::Win32::Foundation::E_FAIL,
+                            )
+                        })?;
+                        let fence_name =
+                            format!("Local\\cef-rs-fence-{pid}-{}-{ring_idx}", ring.pool_id);
+                        let hstring = HSTRING::from(&fence_name);
+                        let raw = unsafe {
+                            release_fence.CreateSharedHandle(None, GENERIC_ALL.0, &hstring)
+                        }
+                        .map_err(|error| {
+                            native_fault(CaptureFailureKind::DeviceCreation, error.code())
+                        })?;
+                        ring.release_fence = Some(release_fence);
+                        ring.release_fence_handle = Some(OwnedSharedHandle::new_nt(
+                            raw,
+                            Arc::new(AtomicUsize::new(0)),
+                        ));
+                        ring.release_fence_name = Some(Arc::from(fence_name));
+                    }
+                    (
+                        Some(device5),
+                        Some(context4),
+                        Some(ready_fence),
+                        Some(ready_handle),
+                        Some(Arc::from(ready_name)),
+                    )
                 }
-                (Some(device5), Some(context4), Some(ready_fence))
-            }
-        };
+            };
         Ok(Self {
             owner: owner_thread,
             export_mode,
@@ -441,6 +466,8 @@ impl D3d11Capture {
             context: Some(context),
             context4,
             ready_fence,
+            ready_fence_handle,
+            ready_fence_name,
             ready_fence_seq: 0,
             open_mode: OpenHandleMode::Unknown,
             slots: [None, None],
@@ -534,28 +561,40 @@ impl D3d11Capture {
             SurfaceKind::View => 0,
             SurfaceKind::Popup => 1,
         };
-        let release_completed = match self.export_mode {
+        let fence_completed = match self.export_mode {
             SharedTextureExportMode::D3d11KeyedMutex => None,
             SharedTextureExportMode::D3d12NamedFence => {
-                let fence = self.shared_rings[ring_idx]
+                let rel_fence = self.shared_rings[ring_idx]
                     .release_fence
                     .as_ref()
                     .ok_or_else(|| CaptureFault::new(CaptureFailureKind::Retired))?;
-                let completed = unsafe { fence.GetCompletedValue() };
-                if completed == u64::MAX {
+                let rel_done = unsafe { rel_fence.GetCompletedValue() };
+                if rel_done == u64::MAX {
                     return Err(native_fault(
                         CaptureFailureKind::DeviceRemoved,
                         DXGI_ERROR_DEVICE_REMOVED,
                     ));
                 }
-                Some(completed)
+                let ready_fence = self
+                    .ready_fence
+                    .as_ref()
+                    .ok_or_else(|| CaptureFault::new(CaptureFailureKind::Retired))?;
+                let ready_done = unsafe { ready_fence.GetCompletedValue() };
+                if ready_done == u64::MAX {
+                    return Err(native_fault(
+                        CaptureFailureKind::DeviceRemoved,
+                        DXGI_ERROR_DEVICE_REMOVED,
+                    ));
+                }
+                Some((rel_done, ready_done))
             }
         };
-        let slot_available = |ring: &SharedTextureRing, idx: usize| match release_completed {
+        let slot_available = |ring: &SharedTextureRing, idx: usize| match fence_completed {
             None => true,
-            Some(completed) => ring.slots[idx]
-                .as_ref()
-                .is_none_or(|slot| slot.pushed_release_value.load(Ordering::Acquire) <= completed),
+            Some((rel_done, ready_done)) => ring.slots[idx].as_ref().is_none_or(|slot| {
+                slot.pushed_release_value.load(Ordering::Acquire) <= rel_done
+                    && slot.ready_fence_value <= ready_done
+            }),
         };
         let slot_index = {
             let ring = &self.shared_rings[ring_idx];
@@ -671,6 +710,7 @@ impl D3d11Capture {
                     );
                 }
             }
+            let mut signaled_ready_seq = 0u64;
             if self.export_mode == SharedTextureExportMode::D3d12NamedFence {
                 let context4 = self
                     .context4
@@ -682,29 +722,36 @@ impl D3d11Capture {
                     .ok_or_else(|| CaptureFault::new(CaptureFailureKind::Retired))?;
                 self.ready_fence_seq = self.ready_fence_seq.saturating_add(1);
                 let seq = self.ready_fence_seq;
+                // GPU-GPU async pipeline: signal the shared producer ready fence and flush
+                // immediately so D3D12 executes `CommandQueue::Wait(ready_fence, seq)` without
+                // stalling the CEF UI thread on the CPU.
                 unsafe { context4.Signal(ready_fence, seq) }.map_err(|error| {
                     native_fault(CaptureFailureKind::CopyResource, error.code())
                 })?;
                 unsafe { context.Flush() };
-                wait_for_fence_value(device, ready_fence, seq)?;
+                signaled_ready_seq = seq;
             } else if _guard.is_none() {
                 // `KeyedMutexGuard::drop` calls `ReleaseSync(0)`, which implicitly flushes the
                 // immediate context; only flush explicitly when no KeyedMutex is attached.
                 unsafe { context.Flush() };
             }
+            let _ = signaled_ready_seq;
         }
         unsafe { device.GetDeviceRemovedReason() }
             .map_err(|error| native_fault(CaptureFailureKind::DeviceRemoved, error.code()))?;
         let copy_us = started.elapsed().as_micros() as u64;
         self.metrics.copies += 1;
 
+        let ready_seq = self.ready_fence_seq;
+        let ready_fence_name = self.ready_fence_name.clone();
         let ring = &mut self.shared_rings[ring_idx];
         let named_export = if self.export_mode == SharedTextureExportMode::D3d12NamedFence {
             ring.next_release_fence_value = ring.next_release_fence_value.saturating_add(1);
             let release_value = ring.next_release_fence_value;
             let slot = ring.slots[slot_index]
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| CaptureFault::new(CaptureFailureKind::StagingCreation))?;
+            slot.ready_fence_value = ready_seq;
             let tex_name = slot
                 .shared_name
                 .as_ref()
@@ -713,13 +760,17 @@ impl D3d11Capture {
                 .release_fence_name
                 .as_ref()
                 .ok_or_else(|| CaptureFault::new(CaptureFailureKind::InvalidHandle))?;
-            Some(D3d12NamedExport::new(
+            let mut export = D3d12NamedExport::new(
                 Arc::clone(tex_name),
                 Arc::clone(fence_name),
                 release_value,
                 self.adapter_luid,
                 Arc::clone(&slot.pushed_release_value),
-            ))
+            );
+            if let Some(acq_name) = ready_fence_name {
+                export = export.with_acquire_fence(acq_name, ready_seq);
+            }
+            Some(export)
         } else {
             None
         };
@@ -910,6 +961,7 @@ impl D3d11Capture {
             keyed_mutex,
             shared_name,
             pushed_release_value: Arc::new(AtomicU64::new(0)),
+            ready_fence_value: 0,
             handle,
             keepalive: Arc::new(()),
             bytes,
@@ -1174,6 +1226,9 @@ impl D3d11Capture {
         }
         if let Some(fence) = self.ready_fence.take() {
             std::mem::forget(fence);
+        }
+        if let Some(handle) = self.ready_fence_handle.take() {
+            std::mem::forget(handle);
         }
         for slot in &mut self.slots {
             if let Some(staging) = slot.take() {
@@ -2019,44 +2074,16 @@ mod tests {
     }
 }
 
-fn wait_for_fence_value(
-    device: &ID3D11Device,
-    fence: &ID3D11Fence,
-    target: u64,
-) -> Result<(), CaptureFault> {
-    if unsafe { fence.GetCompletedValue() } >= target {
-        return Ok(());
-    }
-    let deadline = Instant::now() + std::time::Duration::from_millis(50);
-    for _ in 0..256 {
-        std::hint::spin_loop();
-        if unsafe { fence.GetCompletedValue() } >= target {
-            return Ok(());
-        }
-    }
-    while Instant::now() < deadline {
-        std::thread::yield_now();
-        if unsafe { fence.GetCompletedValue() } >= target {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_micros(200));
-    }
-    unsafe { device.GetDeviceRemovedReason() }
-        .map_err(|error| native_fault(CaptureFailureKind::DeviceRemoved, error.code()))?;
-    Err(CaptureFault::new(CaptureFailureKind::CopyResource))
-}
+type HardwareD3d11Bundle = (
+    ID3D11Device,
+    ID3D11Device1,
+    ID3D11DeviceContext,
+    Option<(i32, u32)>,
+);
 
 fn create_hardware_d3d11_device_for_luid(
     target_luid: Option<(i32, u32)>,
-) -> Result<
-    (
-        ID3D11Device,
-        ID3D11Device1,
-        ID3D11DeviceContext,
-        Option<(i32, u32)>,
-    ),
-    CaptureFault,
-> {
+) -> Result<HardwareD3d11Bundle, CaptureFault> {
     let levels = [
         D3D_FEATURE_LEVEL_11_0,
         D3D_FEATURE_LEVEL_10_1,

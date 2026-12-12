@@ -338,20 +338,17 @@ impl UiRegistry {
             _ => None,
         };
         let invalid_epoch = matches!(&command, BrowserCommand::Input(event) if event.epoch != entry.session.input_epoch());
+        let blocked_by_reset = (is_input && (entry.session.input_reset_pending() || invalid_epoch))
+            || (entry.session.input_reset_pending()
+                && (matches!(
+                    &command,
+                    BrowserCommand::MouseClick(_)
+                        | BrowserCommand::TouchEvent(_)
+                        | BrowserCommand::DragTarget(_)
+                ) || (!is_native_child && matches!(&command, BrowserCommand::SetFocus(true)))));
         let result = if let Some(error) = validation_error {
             Err(error)
-        } else if draining {
-            Err(EngineError::Closing)
-        } else if is_input && (entry.session.input_reset_pending() || invalid_epoch) {
-            Err(EngineError::Closing)
-        } else if entry.session.input_reset_pending()
-            && (matches!(
-                &command,
-                BrowserCommand::MouseClick(_)
-                    | BrowserCommand::TouchEvent(_)
-                    | BrowserCommand::DragTarget(_)
-            ) || (!is_native_child && matches!(&command, BrowserCommand::SetFocus(true))))
-        {
+        } else if draining || blocked_by_reset {
             Err(EngineError::Closing)
         } else {
             entry.session.admit_command(command)

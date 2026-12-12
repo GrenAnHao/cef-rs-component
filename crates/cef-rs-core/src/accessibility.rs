@@ -330,9 +330,7 @@ impl AxTreeState {
         for update in delta.nodes {
             let bounded = update.into_bounded_node();
             let id = bounded.id;
-            if self.snapshot.nodes.contains_key(&id) {
-                self.snapshot.nodes.insert(id, bounded);
-            } else if self.snapshot.nodes.len() < MAX_AX_NODES {
+            if self.snapshot.nodes.contains_key(&id) || self.snapshot.nodes.len() < MAX_AX_NODES {
                 self.snapshot.nodes.insert(id, bounded);
             } else {
                 self.snapshot.truncated = true;

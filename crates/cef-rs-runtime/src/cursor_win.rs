@@ -170,7 +170,7 @@ pub(crate) fn extract_hcursor_data(hcursor: isize) -> Option<NativeCursorData> {
             return None;
         }
         // Legacy non-alpha color cursors use all-zero alpha + the 1-bit AND mask.
-        if bgra.chunks_exact(4).all(|px| px[3] == 0) && info.hbm_mask != 0 {
+        if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) && info.hbm_mask != 0 {
             let (mw, mh) = read_bitmap_dims(info.hbm_mask)?;
             if mw == bw && mh >= bh {
                 let mut mask_bgra = vec![0u8; byte_len];
@@ -195,7 +195,12 @@ pub(crate) fn extract_hcursor_data(hcursor: isize) -> Option<NativeCursorData> {
                     )
                 };
                 if mlines == bh {
-                    for (px, mpx) in bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
+                    for (px, mpx) in bgra
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(mask_bgra.as_chunks::<4>().0.iter())
+                    {
                         if mpx[0] == 0 && mpx[1] == 0 && mpx[2] == 0 {
                             px[3] = 255;
                         } else {
@@ -226,7 +231,7 @@ pub(crate) fn extract_hcursor_data(hcursor: isize) -> Option<NativeCursorData> {
     if w > MAX_CUSTOM_CURSOR_DIMENSION || cursor_h > MAX_CUSTOM_CURSOR_DIMENSION {
         return None;
     }
-    let dib_stride = ((w as usize + 31) / 32) * 4;
+    let dib_stride = (w as usize).div_ceil(32) * 4;
     let total_dib_bytes = dib_stride.checked_mul(bh as usize)?;
     let mut dib = vec![0u8; total_dib_bytes];
     let mut bmi = BitmapInfo2 {
@@ -256,7 +261,7 @@ pub(crate) fn extract_hcursor_data(hcursor: isize) -> Option<NativeCursorData> {
     if lines != bh {
         return None;
     }
-    let mask_stride = ((w as usize + 15) / 16) * 2;
+    let mask_stride = (w as usize).div_ceil(16) * 2;
     let plane_bytes = mask_stride.checked_mul(cursor_h as usize)?;
     let mut and_mask = Vec::with_capacity(plane_bytes);
     let mut xor_mask = Vec::with_capacity(plane_bytes);
@@ -384,7 +389,7 @@ pub(crate) fn resolve_cef_cursor(
         return NativeCursorData::Standard(standard);
     }
 
-    let raw = type_.get_raw() as i32;
+    let raw = type_.get_raw();
     if let Some(cached) = resource_cursor_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

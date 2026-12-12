@@ -80,12 +80,12 @@ impl UiRegistry {
                 }
                 // This close task provides one bounded opportunity to recover a
                 // rejected cleanup post. No timer and no repeated hidden retry.
-                if !entry.input_reset_posted && !entry.input_reset_ready {
-                    if let (Some(id), Some(executor)) =
+                if !entry.input_reset_posted
+                    && !entry.input_reset_ready
+                    && let (Some(id), Some(executor)) =
                         (entry.session.input_reset_id(), self.executor())
-                    {
-                        let _ = Self::retry_reset(entry, &executor, id);
-                    }
+                {
+                    let _ = Self::retry_reset(entry, &executor, id);
                 }
                 return;
             }

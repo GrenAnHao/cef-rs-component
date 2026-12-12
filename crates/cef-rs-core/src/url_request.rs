@@ -167,13 +167,12 @@ impl UrlRequestSpec {
                 return Err(EngineError::InvalidRequest);
             }
         }
-        if let Some(ct) = &self.upload_content_type {
-            if ct.trim().is_empty()
+        if let Some(ct) = &self.upload_content_type
+            && (ct.trim().is_empty()
                 || ct.len() > MAX_URL_REQUEST_HEADER_BYTES
-                || ct.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
-            {
-                return Err(EngineError::InvalidRequest);
-            }
+                || ct.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n'))
+        {
+            return Err(EngineError::InvalidRequest);
         }
         let max_valid = if self.flags.no_download_data {
             self.max_response_bytes <= HARD_MAX_URL_RESPONSE_BYTES

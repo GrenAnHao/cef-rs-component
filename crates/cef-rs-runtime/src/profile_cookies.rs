@@ -402,6 +402,26 @@ impl ProfileCookieRegistry {
         Ok(ProfileActionTicket { request_id, state })
     }
 
+    pub(crate) fn set_proxy(
+        &self,
+        profile: ProfileHandle,
+        proxy: cef_rs_core::host_capabilities::ProxyConfig,
+    ) -> Result<ProfileActionTicket, HostCapabilityError> {
+        proxy.validate()?;
+        let request_id = self.begin_request(profile)?;
+        let state = self.post_with_state(
+            request_id,
+            &self.actions,
+            ProfileActionStatus::Pending,
+            TaskPayload::SetProfileProxy {
+                request_id,
+                handle: profile,
+                proxy,
+            },
+        )?;
+        Ok(ProfileActionTicket { request_id, state })
+    }
+
     // ---- CEF UI sequence execution ----
 
     fn ready_context(&self, handle: ProfileHandle) -> Result<RequestContext, HostCapabilityError> {
@@ -727,6 +747,120 @@ impl ProfileCookieRegistry {
             });
         }
     }
+
+    pub(crate) fn run_set_proxy(
+        &self,
+        on_ui: bool,
+        request_id: CookieRequestId,
+        handle: ProfileHandle,
+        proxy: cef_rs_core::host_capabilities::ProxyConfig,
+    ) {
+        let mut guard = PendingCounterGuard::new(self.pending.clone());
+        let state = lock(&self.actions)
+            .remove(&request_id)
+            .unwrap_or_else(|| Arc::new(Mutex::new(ProfileActionStatus::Pending)));
+        let mut finish = |status: ProfileActionStatus| {
+            *lock(&state) = status;
+            guard.release();
+            let _ = self.ui.wake();
+        };
+        if !on_ui {
+            finish(ProfileActionStatus::Failed {
+                request_id,
+                error: HostCapabilityError::Cancelled,
+            });
+            return;
+        }
+        if let Err(err) = proxy.validate() {
+            finish(ProfileActionStatus::Failed {
+                request_id,
+                error: err,
+            });
+            return;
+        }
+        let context = match self.ready_context(handle) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                finish(ProfileActionStatus::Failed {
+                    request_id,
+                    error: err,
+                });
+                return;
+            }
+        };
+        let cef_name = CefString::from("proxy");
+        self.audit.record();
+        if context.can_set_preference(Some(&cef_name)) == 0 {
+            drop(context);
+            finish(ProfileActionStatus::Failed {
+                request_id,
+                error: HostCapabilityError::PreferenceBlocked,
+            });
+            return;
+        }
+        let Some(mut cef_value) = build_cef_proxy_preference_value(&proxy) else {
+            drop(context);
+            finish(ProfileActionStatus::Failed {
+                request_id,
+                error: HostCapabilityError::InvalidPreferenceValue,
+            });
+            return;
+        };
+        let mut err_buf = WritableCefString::new();
+        let mut err_cef = err_buf.as_mut_cef();
+        self.audit.record();
+        let ok =
+            context.set_preference(Some(&cef_name), Some(&mut cef_value), Some(&mut err_cef)) != 0;
+        drop(cef_value);
+        drop(context);
+        drop(err_buf);
+        if ok {
+            finish(ProfileActionStatus::Succeeded { request_id });
+        } else {
+            finish(ProfileActionStatus::Failed {
+                request_id,
+                error: HostCapabilityError::OperationFailed,
+            });
+        }
+    }
+}
+
+fn build_cef_proxy_preference_value(
+    proxy: &cef_rs_core::host_capabilities::ProxyConfig,
+) -> Option<Value> {
+    use cef_rs_core::host_capabilities::ProxyConfig;
+    let mut dict = cef::dictionary_value_create()?;
+    let mode = match proxy {
+        ProxyConfig::Direct => "direct",
+        ProxyConfig::System => "system",
+        ProxyConfig::AutoDetect => "auto_detect",
+        ProxyConfig::FixedServers {
+            server,
+            bypass_list,
+        } => {
+            dict.set_string(
+                Some(&CefString::from("server")),
+                Some(&CefString::from(server.as_str())),
+            );
+            if let Some(bypass) = bypass_list {
+                dict.set_string(
+                    Some(&CefString::from("bypass_list")),
+                    Some(&CefString::from(bypass.as_str())),
+                );
+            }
+            "fixed_servers"
+        }
+        ProxyConfig::PacScript { url } => {
+            dict.set_string(
+                Some(&CefString::from("pac_url")),
+                Some(&CefString::from(url.as_str())),
+            );
+            "pac_script"
+        }
+    };
+    dict.set_string(Some(&CefString::from("mode")), Some(&CefString::from(mode)));
+    let v = cef::value_create()?;
+    (v.set_dictionary(Some(&mut dict)) != 0).then_some(v)
 }
 
 fn build_cef_preference_value(value: &PreferenceValue) -> Option<Value> {

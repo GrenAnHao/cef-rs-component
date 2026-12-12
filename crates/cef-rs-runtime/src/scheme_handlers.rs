@@ -3,15 +3,17 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cef::*;
 use cef_rs_core::custom_schemes::{
-    CustomSchemeValidationError, MAX_SCHEME_TOTAL_MEMORY_BYTES, MemoryAsset, ProfileSchemeBinding,
-    SchemeAssetSource, normalize_memory_asset_path, validate_profile_scheme_binding,
+    CustomSchemeValidationError, DynamicResourceMeta, DynamicResourceStream, DynamicSchemeHandler,
+    DynamicSchemeRequest, MAX_INTERCEPT_REQUEST_HEADERS, MAX_SCHEME_TOTAL_MEMORY_BYTES,
+    MemoryAsset, ProfileSchemeBinding, RangeParseOutcome, SchemeAssetSource,
+    normalize_memory_asset_path, parse_http_range_header, validate_profile_scheme_binding,
 };
 use cef_rs_core::ports::PolicyAction;
 use url::Url;
@@ -39,6 +41,19 @@ pub(crate) fn mime_for_extension(path: &Path) -> &'static str {
         "txt" | "log" => "text/plain",
         "xml" => "application/xml",
         "pdf" => "application/pdf",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "ogg" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
         _ => "application/octet-stream",
     }
 }
@@ -188,8 +203,37 @@ pub(crate) fn not_found_resource_handler() -> ResourceHandler {
 struct FileStreamState {
     file: File,
     mime_type: String,
-    length: u64,
-    offset: u64,
+    total_length: u64,
+    remaining: u64,
+    status_code: i32,
+    content_range: Option<String>,
+}
+
+impl FileStreamState {
+    fn apply_range_header(&mut self, raw_range: Option<&str>) {
+        let Some(raw) = raw_range.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        match parse_http_range_header(raw, self.total_length) {
+            RangeParseOutcome::None => {}
+            RangeParseOutcome::Satisfiable(resolved) => {
+                if self.file.seek(SeekFrom::Start(resolved.start)).is_ok() {
+                    self.status_code = 206;
+                    self.remaining = resolved.content_length();
+                    self.content_range = Some(resolved.content_range_header());
+                } else {
+                    self.status_code = 500;
+                    self.remaining = 0;
+                    self.content_range = None;
+                }
+            }
+            RangeParseOutcome::Unsatisfiable { total_len } => {
+                self.status_code = 416;
+                self.remaining = 0;
+                self.content_range = Some(format!("bytes */{total_len}"));
+            }
+        }
+    }
 }
 
 wrap_resource_handler! {
@@ -200,10 +244,25 @@ wrap_resource_handler! {
     impl ResourceHandler {
         fn open(
             &self,
-            _request: Option<&mut Request>,
+            request: Option<&mut Request>,
             handle_request: Option<&mut ::std::os::raw::c_int>,
             _callback: Option<&mut Callback>,
         ) -> ::std::os::raw::c_int {
+            if let Some(req) = request {
+                let raw_range = CefString::from(
+                    &req.header_by_name(Some(&CefString::from("Range"))),
+                )
+                .to_string();
+                if !raw_range.is_empty() {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(state) = guard.as_mut() {
+                        state.apply_range_header(Some(&raw_range));
+                    }
+                }
+            }
             if let Some(handle_request) = handle_request {
                 *handle_request = 1;
             }
@@ -222,11 +281,23 @@ wrap_resource_handler! {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(state) = guard.as_ref() {
                 if let Some(response) = response {
-                    response.set_status(200);
+                    response.set_status(state.status_code);
                     response.set_mime_type(Some(&CefString::from(state.mime_type.as_str())));
+                    response.set_header_by_name(
+                        Some(&CefString::from("Accept-Ranges")),
+                        Some(&CefString::from("bytes")),
+                        1,
+                    );
+                    if let Some(cr) = &state.content_range {
+                        response.set_header_by_name(
+                            Some(&CefString::from("Content-Range")),
+                            Some(&CefString::from(cr.as_str())),
+                            1,
+                        );
+                    }
                 }
                 if let Some(len) = response_length {
-                    *len = i64::try_from(state.length).unwrap_or(-1);
+                    *len = i64::try_from(state.remaining).unwrap_or(-1);
                 }
             } else {
                 if let Some(response) = response {
@@ -262,7 +333,16 @@ wrap_resource_handler! {
                 }
                 return 0;
             };
-            let max_chunk = (bytes_to_read as usize).min(256 * 1024);
+            if state.remaining == 0 {
+                *guard = None;
+                if let Some(read) = bytes_read {
+                    *read = 0;
+                }
+                return 0;
+            }
+            let max_chunk = (bytes_to_read as usize)
+                .min(256 * 1024)
+                .min(usize::try_from(state.remaining).unwrap_or(usize::MAX));
             // SAFETY: CEF provides `data_out` valid for `bytes_to_read` bytes.
             let slice = unsafe { std::slice::from_raw_parts_mut(data_out, max_chunk) };
             match state.file.read(slice) {
@@ -274,8 +354,8 @@ wrap_resource_handler! {
                     0
                 }
                 Ok(n) => {
-                    state.offset = state.offset.saturating_add(n as u64);
-                    if state.offset >= state.length {
+                    state.remaining = state.remaining.saturating_sub(n as u64);
+                    if state.remaining == 0 {
                         *guard = None;
                     }
                     if let Some(read) = bytes_read {
@@ -294,6 +374,139 @@ wrap_resource_handler! {
             *guard = None;
         }
     }
+}
+
+struct DynamicStreamState {
+    stream: Box<dyn DynamicResourceStream>,
+    meta: DynamicResourceMeta,
+}
+
+wrap_resource_handler! {
+    struct DynamicStreamResourceHandler {
+        state: Arc<Mutex<Option<DynamicStreamState>>>,
+    }
+
+    impl ResourceHandler {
+        fn open(
+            &self,
+            _request: Option<&mut Request>,
+            handle_request: Option<&mut ::std::os::raw::c_int>,
+            _callback: Option<&mut Callback>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(handle_request) = handle_request {
+                *handle_request = 1;
+            }
+            1
+        }
+
+        fn response_headers(
+            &self,
+            response: Option<&mut Response>,
+            response_length: Option<&mut i64>,
+            _redirect_url: Option<&mut CefString>,
+        ) {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(state) = guard.as_ref() {
+                if let Some(response) = response {
+                    response.set_status(i32::from(state.meta.status_code));
+                    response.set_mime_type(Some(&CefString::from(state.meta.mime_type.as_str())));
+                    for (name, value) in &state.meta.headers {
+                        response.set_header_by_name(
+                            Some(&CefString::from(name.as_str())),
+                            Some(&CefString::from(value.as_str())),
+                            1,
+                        );
+                    }
+                }
+                if let Some(len) = response_length {
+                    *len = state
+                        .meta
+                        .content_length
+                        .and_then(|v| i64::try_from(v).ok())
+                        .unwrap_or(-1);
+                }
+            } else {
+                if let Some(response) = response {
+                    response.set_status(500);
+                    response.set_mime_type(Some(&CefString::from("text/plain")));
+                }
+                if let Some(len) = response_length {
+                    *len = 0;
+                }
+            }
+        }
+
+        fn read(
+            &self,
+            data_out: *mut u8,
+            bytes_to_read: ::std::os::raw::c_int,
+            bytes_read: Option<&mut ::std::os::raw::c_int>,
+            _callback: Option<&mut ResourceReadCallback>,
+        ) -> ::std::os::raw::c_int {
+            if data_out.is_null() || bytes_to_read <= 0 {
+                if let Some(read) = bytes_read {
+                    *read = 0;
+                }
+                return 0;
+            }
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(state) = guard.as_mut() else {
+                if let Some(read) = bytes_read {
+                    *read = 0;
+                }
+                return 0;
+            };
+            let max_chunk = (bytes_to_read as usize).min(256 * 1024);
+            // SAFETY: CEF provides `data_out` valid for `bytes_to_read` bytes.
+            let slice = unsafe { std::slice::from_raw_parts_mut(data_out, max_chunk) };
+            match state.stream.read_chunk(slice) {
+                Ok(0) | Err(_) => {
+                    *guard = None;
+                    if let Some(read) = bytes_read {
+                        *read = 0;
+                    }
+                    0
+                }
+                Ok(n) => {
+                    let clamped = n.min(max_chunk);
+                    if let Some(read) = bytes_read {
+                        *read = clamped as i32;
+                    }
+                    1
+                }
+            }
+        }
+
+        fn cancel(&self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(mut state) = guard.take() {
+                state.stream.cancel();
+            }
+        }
+    }
+}
+
+pub(crate) fn dynamic_stream_resource_handler(
+    mut stream: Box<dyn DynamicResourceStream>,
+) -> ResourceHandler {
+    let meta = stream.meta();
+    if meta.validate().is_err() {
+        stream.cancel();
+        return DynamicStreamResourceHandler::new(Arc::new(Mutex::new(None)));
+    }
+    DynamicStreamResourceHandler::new(Arc::new(Mutex::new(Some(DynamicStreamState {
+        stream,
+        meta,
+    }))))
 }
 
 #[derive(Clone, Debug)]
@@ -415,11 +628,14 @@ impl ConfinedDirectoryAssetHandler {
         if !meta.is_file() {
             return not_found_resource_handler();
         }
+        let total_length = meta.len();
         ConfinedFileResourceHandler::new(Arc::new(Mutex::new(Some(FileStreamState {
             file,
             mime_type: mime.to_owned(),
-            length: meta.len(),
-            offset: 0,
+            total_length,
+            remaining: total_length,
+            status_code: 200,
+            content_range: None,
         }))))
     }
 }
@@ -449,6 +665,7 @@ fn percent_decode_strict(input: &str) -> Option<String> {
 enum AssetSourceRuntime {
     Memory(Arc<BTreeMap<String, MemoryAsset>>),
     Directory(Arc<ConfinedDirectoryAssetHandler>),
+    Dynamic(Arc<dyn DynamicSchemeHandler>),
 }
 
 pub(crate) fn build_scheme_handler_factory(
@@ -467,6 +684,7 @@ pub(crate) fn build_scheme_handler_factory(
         SchemeAssetSource::Directory { root, default_page } => AssetSourceRuntime::Directory(
             Arc::new(ConfinedDirectoryAssetHandler::new(root, default_page)?),
         ),
+        SchemeAssetSource::Dynamic(handler) => AssetSourceRuntime::Dynamic(Arc::clone(handler)),
     };
     Ok(ProfileAssetSchemeFactory::new(
         policy,
@@ -546,6 +764,33 @@ wrap_scheme_handler_factory! {
                     }
                 }
                 AssetSourceRuntime::Directory(dir) => Some(dir.open_handler(&url)),
+                AssetSourceRuntime::Dynamic(handler) => {
+                    let method = CefString::from(&request.method()).to_string();
+                    let mut map = CefStringMultimap::new();
+                    request.header_map(Some(&mut map));
+                    let mut headers = Vec::new();
+                    let mut range = None;
+                    for (k, vals) in map {
+                        for v in vals {
+                            if range.is_none() && k.eq_ignore_ascii_case("range") && !v.is_empty() {
+                                range = Some(v.clone());
+                            }
+                            if headers.len() < MAX_INTERCEPT_REQUEST_HEADERS {
+                                headers.push((k.clone(), v));
+                            }
+                        }
+                    }
+                    let req = DynamicSchemeRequest {
+                        url,
+                        method,
+                        headers,
+                        range,
+                    };
+                    Some(match handler.open(&req) {
+                        Some(stream) => dynamic_stream_resource_handler(stream),
+                        None => not_found_resource_handler(),
+                    })
+                }
             }
         }
     }
@@ -660,5 +905,82 @@ mod tests {
             "denied missing request returns CancelNetworkResource"
         );
         assert_eq!(policy.snapshot().0[PolicyAction::Resource as usize], 1);
+    }
+
+    #[test]
+    fn confined_file_stream_state_applies_satisfiable_and_unsatisfiable_ranges() {
+        let dir = std::env::temp_dir().join(format!("cef-rs-range-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("clip.mp4");
+        fs::write(&file_path, b"0123456789abcdefghij").unwrap();
+
+        let file = OpenOptions::new().read(true).open(&file_path).unwrap();
+        let mut state = FileStreamState {
+            file,
+            mime_type: "video/mp4".into(),
+            total_length: 20,
+            remaining: 20,
+            status_code: 200,
+            content_range: None,
+        };
+        state.apply_range_header(Some("bytes=5-9"));
+        assert_eq!(state.status_code, 206);
+        assert_eq!(state.remaining, 5);
+        assert_eq!(state.content_range.as_deref(), Some("bytes 5-9/20"));
+        let mut buf = [0u8; 16];
+        let max_read = state.remaining as usize;
+        let n = state.file.read(&mut buf[..max_read]).unwrap();
+        assert_eq!(&buf[..n], b"56789");
+
+        let file2 = OpenOptions::new().read(true).open(&file_path).unwrap();
+        let mut oob = FileStreamState {
+            file: file2,
+            mime_type: "video/mp4".into(),
+            total_length: 20,
+            remaining: 20,
+            status_code: 200,
+            content_range: None,
+        };
+        oob.apply_range_header(Some("bytes=50-60"));
+        assert_eq!(oob.status_code, 416);
+        assert_eq!(oob.remaining, 0);
+        assert_eq!(oob.content_range.as_deref(), Some("bytes */20"));
+
+        assert_eq!(mime_for_extension(&file_path), "video/mp4");
+        assert_eq!(mime_for_extension(Path::new("font.woff2")), "font/woff2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_scheme_source_builds_factory_without_validation_error() {
+        struct EmptyDynamic;
+        impl DynamicSchemeHandler for EmptyDynamic {
+            fn open(&self, _req: &DynamicSchemeRequest) -> Option<Box<dyn DynamicResourceStream>> {
+                None
+            }
+        }
+        let policy = NativePolicy::new(
+            Arc::new(
+                CompiledPolicy::compile_with_custom_schemes(
+                    &TrustedContentPolicy {
+                        allowed_origins: vec!["app://local".into()],
+                        allow_embedded_data: false,
+                    },
+                    &[CustomSchemeConfig::standard_app(
+                        "app",
+                        Some("local".into()),
+                    )],
+                )
+                .unwrap(),
+            ),
+            std::sync::Weak::new(),
+        );
+        let binding = ProfileSchemeBinding {
+            scheme: "app".into(),
+            domain: Some("local".into()),
+            source: SchemeAssetSource::Dynamic(Arc::new(EmptyDynamic)),
+        };
+        assert!(build_scheme_handler_factory(policy, &binding).is_ok());
     }
 }

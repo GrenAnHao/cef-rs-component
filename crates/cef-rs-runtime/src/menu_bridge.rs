@@ -311,17 +311,16 @@ impl Scope {
         self.lease.is_current(&now).unwrap_or(false) && self.current()
     }
     pub fn terminal(&self, id: ContextMenuRequestId) {
-        if id.sequence != 0 {
-            if let Some(d) = self.delivery.upgrade() {
-                if let Err(e) = d.dismiss(id) {
-                    self.fail(format!("terminal delivery: {e:?}"));
-                }
-            }
+        if id.sequence != 0
+            && let Some(d) = self.delivery.upgrade()
+            && let Err(e) = d.dismiss(id)
+        {
+            self.fail(format!("terminal delivery: {e:?}"));
         }
-        if let Some(r) = self.registry.upgrade() {
-            if let Err(e) = r.menu_wake() {
-                self.fail(format!("terminal wake refused: {e:?}"));
-            }
+        if let Some(r) = self.registry.upgrade()
+            && let Err(e) = r.menu_wake()
+        {
+            self.fail(format!("terminal wake refused: {e:?}"));
         }
     }
     pub fn fail(&self, reason: impl Into<String>) {
@@ -701,10 +700,8 @@ pub(crate) fn append_capability_items(model: &mut MenuModel, caps: MenuCapabilit
         .collect();
     // An empty flat list must not skip the structural items below: the structure
     // opt-in can be the only capability the host enabled.
-    if !items.is_empty() {
-        if !model.entries.is_empty() {
-            model.entries.push(MenuItem::Separator { visible: true });
-        }
+    if !items.is_empty() && !model.entries.is_empty() {
+        model.entries.push(MenuItem::Separator { visible: true });
     }
     for (command_id, label) in items {
         model.entries.push(MenuItem::Command(MenuCommand {
@@ -799,10 +796,10 @@ pub(crate) fn unsupported_capabilities_with_caps(
             }
             MenuItem::Submenu(g) => {
                 for c in &g.entries {
-                    if let MenuChild::Command(c) = c {
-                        if let Some(e) = command(c.command_id) {
-                            return Some(e);
-                        }
+                    if let MenuChild::Command(c) = c
+                        && let Some(e) = command(c.command_id)
+                    {
+                        return Some(e);
                     }
                 }
             }
@@ -1106,8 +1103,10 @@ impl UiRegistry {
                                         None,
                                         "CEF-RS Popup",
                                     );
-                                    let mut settings = BrowserSettings::default();
-                                    settings.windowless_frame_rate = 0;
+                                    let settings = BrowserSettings {
+                                        windowless_frame_rate: 0,
+                                        ..Default::default()
+                                    };
                                     let mut req_ctx =
                                         browser.host().and_then(|h| h.request_context());
                                     let url_cef = CefString::from(url);

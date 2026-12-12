@@ -409,9 +409,7 @@ impl Finds {
         final_update: bool,
     ) -> Option<(Data, FindResult, bool)> {
         let mut s = self.lock();
-        let Some(c) = s.cursors.get_mut(&browser) else {
-            return None;
-        };
+        let c = s.cursors.get_mut(&browser)?;
         let Some(d) = c.row.clone() else {
             if c.highwater.is_none_or(|old| identifier > old) {
                 c.quarantined = true;
@@ -498,22 +496,22 @@ impl Finds {
     pub fn browser_closed(self: &Arc<Self>, browser: BrowserId) {
         let _work = self.work();
         let old = { self.lock().cursors.remove(&browser) };
-        if let Some(mut c) = old {
-            if let Some(d) = c.row.take() {
-                let mut q = d.status.lock().unwrap_or_else(|e| e.into_inner());
-                q.cancel_requested = true;
-                q.phase = FindPhase::Finished;
-                q.outcome = Some(if q.first_failure.is_some() {
-                    FindOutcome::Failed
-                } else if q.query_bytes == 0 && q.issued {
-                    FindOutcome::EmptySelection
-                } else {
-                    FindOutcome::Cancelled
-                });
-                drop(q);
-                self.lock().finished += 1;
-                self.notify_end(&d);
-            }
+        if let Some(mut c) = old
+            && let Some(d) = c.row.take()
+        {
+            let mut q = d.status.lock().unwrap_or_else(|e| e.into_inner());
+            q.cancel_requested = true;
+            q.phase = FindPhase::Finished;
+            q.outcome = Some(if q.first_failure.is_some() {
+                FindOutcome::Failed
+            } else if q.query_bytes == 0 && q.issued {
+                FindOutcome::EmptySelection
+            } else {
+                FindOutcome::Cancelled
+            });
+            drop(q);
+            self.lock().finished += 1;
+            self.notify_end(&d);
         }
     }
     pub(crate) fn selected(&self, browser: Option<BrowserId>, serial: Option<u64>) -> Vec<Data> {
@@ -653,18 +651,16 @@ impl UiRegistry {
             self.finds.finish(&data, FindOutcome::Cancelled);
             return;
         }
-        if !stopped {
-            if let Some(native) = self.find_browser(id.browser) {
+        if !stopped && let Some(native) = self.find_browser(id.browser) {
+            self.menu_audit().record();
+            if let Some(host) = native.host() {
                 self.menu_audit().record();
-                if let Some(host) = native.host() {
-                    self.menu_audit().record();
-                    host.stop_finding(i32::from(clear_selection));
-                    self.finds.clear_session_active(id.browser);
-                    data.status
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .stop_submitted = true;
-                }
+                host.stop_finding(i32::from(clear_selection));
+                self.finds.clear_session_active(id.browser);
+                data.status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stop_submitted = true;
             }
         }
         // Stop is not final/drain. Keep an unresolved operation/identity until real
@@ -681,10 +677,10 @@ wrap_find_handler! {
    let Some(native)=browser else{registry.finds.fault();return};
    if !registry.find_native_matches(self.state.browser,native){registry.finds.fault();return;}
    if !registry.finds.enrolled(self.state.browser){self.state.find_unmanaged.store(true,Ordering::Release);return;}
-   if let Some(data)=registry.finds.active(self.state.browser){if !data.scope.operation_alive(){registry.cancel_finds(Some(self.state.browser),data.scope.serial());}}
+   if let Some(data)=registry.finds.active(self.state.browser)&& !data.scope.operation_alive(){registry.cancel_finds(Some(self.state.browser),data.scope.serial());}
    let rect=selection_rect.map(|r|FindRect{x:r.x,y:r.y,width:r.width,height:r.height});
    if let Some((data,result,done))=registry.finds.result(self.state.browser,identifier,count,active_match_ordinal,rect,final_update!=0){
-    if !status(&data.status).cancel_requested{if let Err(e)=data.sink.update(result){registry.finds.failure(&data,FindFailure::Publish(e));registry.cancel_finds(Some(data.id.browser),data.scope.serial());}}
+    if !status(&data.status).cancel_requested&& let Err(e)=data.sink.update(result){registry.finds.failure(&data,FindFailure::Publish(e));registry.cancel_finds(Some(data.id.browser),data.scope.serial());}
     if done{let q=status(&data.status);let outcome=if q.query_bytes==0{FindOutcome::EmptySelection}else if q.cancel_requested{FindOutcome::Cancelled}else{FindOutcome::Result};registry.finds.finish(&data,outcome);}
     if let Err(e)=registry.menu_wake(){registry.finds.failure(&data,FindFailure::Wake(e));}
    }

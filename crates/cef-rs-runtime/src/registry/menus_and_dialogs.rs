@@ -70,11 +70,11 @@ impl UiRegistry {
             .executor()
             .ok_or(EngineError::Closed)?
             .post(TaskPayload::RetireMenuBinding { browser, serial });
-        if let Err(e) = &result {
-            if let Some(b) = self.menu_bridge.get(browser).filter(|b| b.serial == serial) {
-                b.note(|s| s.post_failures += 1);
-                b.fail(format!("menu retirement post refused: {e:?}"));
-            }
+        if let Err(e) = &result
+            && let Some(b) = self.menu_bridge.get(browser).filter(|b| b.serial == serial)
+        {
+            b.note(|s| s.post_failures += 1);
+            b.fail(format!("menu retirement post refused: {e:?}"));
         }
         result.map(|_| ())
     }
@@ -87,13 +87,11 @@ impl UiRegistry {
         if matches!(
             response,
             cef_rs_core::menu::ContextMenuResponse::Select { .. }
-        ) {
-            if !scope.admission()
-                || self.snapshot(id.browser).state != SessionState::Alive
-                || self.is_draining()
-            {
-                return Err(EngineError::InvalidRequest);
-            }
+        ) && (!scope.admission()
+            || self.snapshot(id.browser).state != SessionState::Alive
+            || self.is_draining())
+        {
+            return Err(EngineError::InvalidRequest);
         }
         let executor = self.executor().ok_or(EngineError::Closed)?;
         let ticket = self.menus.reserve_response(
@@ -276,10 +274,9 @@ impl UiRegistry {
             browser,
             BrowserEvent::BeforeUnloadRequested { request, is_reload },
         ) != PublishResult::Published
+            && let Some(pending) = self.dialogs.take(request)
         {
-            if let Some(pending) = self.dialogs.take(request) {
-                self.finish_dialog(pending, false);
-            }
+            self.finish_dialog(pending, false);
         }
     }
 

@@ -170,10 +170,11 @@ fn parse_node_update(dict: &DictionaryValue) -> Option<AxNodeUpdate> {
     };
 
     let mut offset_container_id = dict_i32(dict, "offset_container_id");
-    if offset_container_id.is_none() && dict.has_key(Some(&loc_key)) != 0 {
-        if let Some(loc) = dict.dictionary(Some(&loc_key)) {
-            offset_container_id = dict_i32(&loc, "offset_container_id");
-        }
+    if offset_container_id.is_none()
+        && dict.has_key(Some(&loc_key)) != 0
+        && let Some(loc) = dict.dictionary(Some(&loc_key))
+    {
+        offset_container_id = dict_i32(&loc, "offset_container_id");
     }
 
     let mut child_ids = Vec::new();

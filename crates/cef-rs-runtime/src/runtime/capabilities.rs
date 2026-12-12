@@ -582,6 +582,40 @@ impl Runtime {
         )
     }
 
+    pub fn pause_download(
+        &self,
+        id: cef_rs_core::host_capabilities::DownloadId,
+    ) -> Result<(), cef_rs_core::host_capabilities::HostCapabilityError> {
+        self.post_host_resolution(
+            id.browser,
+            || {
+                self.registry
+                    .host_requests
+                    .claim_pause_or_resume_download(id)
+            },
+            move || TaskPayload::PauseDownload { id },
+        )
+    }
+
+    pub fn resume_download(
+        &self,
+        id: cef_rs_core::host_capabilities::DownloadId,
+    ) -> Result<(), cef_rs_core::host_capabilities::HostCapabilityError> {
+        self.post_host_resolution(
+            id.browser,
+            || {
+                self.registry
+                    .host_requests
+                    .claim_pause_or_resume_download(id)
+            },
+            move || TaskPayload::ResumeDownload { id },
+        )
+    }
+
+    pub fn set_diagnostics_sink(&self, sink: Option<Arc<dyn cef_rs_core::ports::DiagnosticsSink>>) {
+        self.registry.set_diagnostics_sink(sink);
+    }
+
     pub fn resolve_file_dialog(
         &self,
         id: cef_rs_core::host_capabilities::HostRequestId,
@@ -710,6 +744,16 @@ impl Runtime {
         self.ensure_cookies_ready()?;
         self.profile_cookies
             .set_preference(profile, name.into(), value)
+    }
+
+    pub fn set_profile_proxy(
+        &self,
+        profile: ProfileHandle,
+        proxy: cef_rs_core::host_capabilities::ProxyConfig,
+    ) -> Result<crate::ProfileActionTicket, cef_rs_core::host_capabilities::HostCapabilityError>
+    {
+        self.ensure_cookies_ready()?;
+        self.profile_cookies.set_proxy(profile, proxy)
     }
 
     pub fn ax_tree_slot(

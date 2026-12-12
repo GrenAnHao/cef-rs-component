@@ -27,6 +27,7 @@ pub const MAX_PREFERENCE_NAME_BYTES: usize = 128;
 pub const MAX_PREFERENCE_STRING_BYTES: usize = 4096;
 pub const MAX_PREFERENCE_LIST_ITEMS: usize = 64;
 pub const MAX_HOST_REQUEST_LEDGER_ENTRIES: usize = 256;
+pub const MAX_CONSUMED_HOST_REQUEST_TOKENS: usize = 1024;
 pub const MAX_COOKIE_RECORDS_PER_VISIT: usize = 4096;
 
 #[cfg(windows)]
@@ -171,10 +172,10 @@ impl<K: Ord + Copy> SingleUseLedger<K> {
 
     pub fn take(&mut self, key: &K) -> Result<(), HostCapabilityError> {
         if self.active.remove(key) {
-            if self.consumed.len() >= 1024 {
-                if let Some(oldest) = self.consumed.first().copied() {
-                    self.consumed.remove(&oldest);
-                }
+            if self.consumed.len() >= MAX_CONSUMED_HOST_REQUEST_TOKENS
+                && let Some(oldest) = self.consumed.first().copied()
+            {
+                self.consumed.remove(&oldest);
             }
             self.consumed.insert(*key);
             return Ok(());
@@ -201,10 +202,10 @@ impl<K: Ord + Copy> SingleUseLedger<K> {
     pub fn clear(&mut self) -> Vec<K> {
         let keys: Vec<K> = std::mem::take(&mut self.active).into_iter().collect();
         for &k in &keys {
-            if self.consumed.len() >= 1024 {
-                if let Some(oldest) = self.consumed.first().copied() {
-                    self.consumed.remove(&oldest);
-                }
+            if self.consumed.len() >= MAX_CONSUMED_HOST_REQUEST_TOKENS
+                && let Some(oldest) = self.consumed.first().copied()
+            {
+                self.consumed.remove(&oldest);
             }
             self.consumed.insert(k);
         }
@@ -460,6 +461,67 @@ pub struct CertificateErrorRequest {
     pub id: HostRequestId,
     pub cert_error: i32,
     pub request_url: String,
+    pub cert_subject: String,
+    pub cert_issuer: String,
+    pub cert_sha256_hex: String,
+    pub cert_valid_start_unix: Option<i64>,
+    pub cert_valid_expiry_unix: Option<i64>,
+    pub is_self_signed: bool,
+}
+
+pub const MAX_PROXY_SETTING_BYTES: usize = 1024;
+
+/// Strictly validated runtime proxy configuration applied to a CEF `RequestContext`
+/// via the dedicated `Runtime::set_profile_proxy` API (keeping raw `proxy.*` string
+/// preferences blocked in `validate_preference_name`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProxyConfig {
+    Direct,
+    System,
+    AutoDetect,
+    FixedServers {
+        server: String,
+        bypass_list: Option<String>,
+    },
+    PacScript {
+        url: String,
+    },
+}
+
+impl ProxyConfig {
+    pub fn validate(&self) -> Result<(), HostCapabilityError> {
+        let check_ascii = |s: &str| -> Result<(), HostCapabilityError> {
+            if s.is_empty()
+                || s.len() > MAX_PROXY_SETTING_BYTES
+                || s.trim() != s
+                || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(HostCapabilityError::InvalidPreferenceValue);
+            }
+            Ok(())
+        };
+        match self {
+            Self::Direct | Self::System | Self::AutoDetect => Ok(()),
+            Self::FixedServers {
+                server,
+                bypass_list,
+            } => {
+                check_ascii(server)?;
+                if let Some(bypass) = bypass_list {
+                    check_ascii(bypass)?;
+                }
+                Ok(())
+            }
+            Self::PacScript { url } => {
+                check_ascii(url)?;
+                let lower = url.to_ascii_lowercase();
+                if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                    return Err(HostCapabilityError::InvalidPreferenceValue);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -721,6 +783,14 @@ pub trait AudioStreamService: Send + Sync {
 
     fn on_stream_packet(&self, _browser: BrowserId, _channels: &[Vec<f32>], _pts: i64) {}
 
+    /// Zero-allocation audio callback receiving borrowed planar channel slices directly
+    /// from CEF's audio thread. Override this for real-time audio pipelines; the default
+    /// delegates to [`Self::on_stream_packet`].
+    fn on_stream_packet_slices(&self, browser: BrowserId, channels: &[&[f32]], pts: i64) {
+        let owned: Vec<Vec<f32>> = channels.iter().map(|ch| ch.to_vec()).collect();
+        self.on_stream_packet(browser, &owned, pts);
+    }
+
     fn on_stream_stopped(&self, _browser: BrowserId) {}
 
     fn on_stream_error(&self, _browser: BrowserId, _message: String) {}
@@ -881,10 +951,10 @@ fn validate_confined_output_file(
         return Err(HostCapabilityError::ForbiddenDestination);
     }
     let target = canon_parent.join(file_name);
-    if let Ok(existing_meta) = fs::symlink_metadata(&target) {
-        if existing_meta.is_dir() || is_reparse_or_symlink(&existing_meta) {
-            return Err(HostCapabilityError::ForbiddenDestination);
-        }
+    if let Ok(existing_meta) = fs::symlink_metadata(&target)
+        && (existing_meta.is_dir() || is_reparse_or_symlink(&existing_meta))
+    {
+        return Err(HostCapabilityError::ForbiddenDestination);
     }
     for root in forbidden_roots {
         let resolved_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
@@ -1244,5 +1314,50 @@ mod tests {
             merged.audio.as_ref().unwrap(),
             runtime.audio.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn proxy_config_validation_rejects_malformed_and_accepts_valid_modes() {
+        assert_eq!(ProxyConfig::Direct.validate(), Ok(()));
+        assert_eq!(ProxyConfig::System.validate(), Ok(()));
+        assert_eq!(ProxyConfig::AutoDetect.validate(), Ok(()));
+        assert_eq!(
+            ProxyConfig::FixedServers {
+                server: "http=127.0.0.1:8080;https=127.0.0.1:8080".into(),
+                bypass_list: Some("localhost;127.0.0.1".into()),
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            ProxyConfig::PacScript {
+                url: "https://proxy.example.invalid/proxy.pac".into(),
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            ProxyConfig::FixedServers {
+                server: "   ".into(),
+                bypass_list: None,
+            }
+            .validate(),
+            Err(HostCapabilityError::InvalidPreferenceValue)
+        );
+        assert_eq!(
+            ProxyConfig::PacScript {
+                url: "file:///C:/proxy.pac".into(),
+            }
+            .validate(),
+            Err(HostCapabilityError::InvalidPreferenceValue)
+        );
+        assert_eq!(
+            ProxyConfig::FixedServers {
+                server: "127.0.0.1:8080\r\nInjected".into(),
+                bypass_list: None,
+            }
+            .validate(),
+            Err(HostCapabilityError::InvalidPreferenceValue)
+        );
     }
 }

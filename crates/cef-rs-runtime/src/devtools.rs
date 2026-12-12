@@ -171,10 +171,10 @@ impl DevToolsLedger {
     }
     pub fn note_associated(&self, id: AuxiliaryId, associated: bool) {
         let mut s = self.lock();
-        if let Some(row) = s.rows.get_mut(&id.owner) {
-            if row.id == id {
-                row.associated = Some(associated);
-            }
+        if let Some(row) = s.rows.get_mut(&id.owner)
+            && row.id == id
+        {
+            row.associated = Some(associated);
         }
     }
     pub fn phase_name(&self, owner: BrowserId) -> Option<&'static str> {
@@ -614,13 +614,12 @@ impl DevToolsLedger {
     }
     pub fn close_post_failed(&self, ticket: AuxiliaryCloseTicket) {
         let mut s = self.lock();
-        if let Ok(row) = Self::row(&mut s, ticket.id) {
-            if row.phase == Phase::Created(ticket.native_id)
-                && row.close_posted == Some(ticket.nonce)
-            {
-                row.close_posted = None;
-                row.close_failed = true;
-            }
+        if let Ok(row) = Self::row(&mut s, ticket.id)
+            && row.phase == Phase::Created(ticket.native_id)
+            && row.close_posted == Some(ticket.nonce)
+        {
+            row.close_posted = None;
+            row.close_failed = true;
         }
         if let Some(next) = s.close_post_failures.checked_add(1) {
             s.close_post_failures = next;

@@ -1,5 +1,67 @@
 use super::*;
 
+/// Seconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+
+fn cef_basetime_to_unix_secs(bt: Basetime) -> Option<i64> {
+    if bt.val <= 0 {
+        return None;
+    }
+    let secs_since_1601 = bt.val / 1_000_000;
+    Some(secs_since_1601 - WINDOWS_TO_UNIX_EPOCH_SECS)
+}
+
+fn extract_ssl_cert_details(
+    ssl_info: Option<&mut Sslinfo>,
+) -> (String, String, String, Option<i64>, Option<i64>, bool) {
+    let Some(cert) = ssl_info.and_then(|info| info.x509_certificate()) else {
+        return (
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+            false,
+        );
+    };
+    let subject = cert
+        .subject()
+        .map(|p| truncate_utf8_bytes(&CefString::from(&p.display_name()).to_string(), 256))
+        .unwrap_or_default();
+    let issuer = cert
+        .issuer()
+        .map(|p| truncate_utf8_bytes(&CefString::from(&p.display_name()).to_string(), 256))
+        .unwrap_or_default();
+    let valid_start = cef_basetime_to_unix_secs(cert.valid_start());
+    let valid_expiry = cef_basetime_to_unix_secs(cert.valid_expiry());
+    let mut sha256_hex = String::new();
+    if let Some(der) = cert.derencoded() {
+        let len = der.size().min(64 * 1024);
+        if len > 0 {
+            let mut buf = vec![0u8; len];
+            let copied = der.data(Some(&mut buf), 0).min(len);
+            if copied > 0 {
+                use sha2::Digest;
+                let digest = sha2::Sha256::digest(&buf[..copied]);
+                sha256_hex.reserve(digest.len() * 2);
+                for b in digest {
+                    use std::fmt::Write;
+                    let _ = write!(&mut sha256_hex, "{b:02x}");
+                }
+            }
+        }
+    }
+    let is_self_signed = !subject.is_empty() && subject == issuer;
+    (
+        subject,
+        issuer,
+        sha256_hex,
+        valid_start,
+        valid_expiry,
+        is_self_signed,
+    )
+}
+
 wrap_request_handler! {
     pub(in crate::client) struct RuntimeRequestHandler {
         state: Arc<BrowserClientState>,
@@ -151,15 +213,20 @@ wrap_request_handler! {
         fn on_render_process_terminated(&self,_browser:Option<&mut Browser>,status:TerminationStatus,error_code:i32,error_string:Option<&CefString>){
             self.state.clear_pending_post();
             let reason = error_string.map(ToString::to_string).unwrap_or_default();
-            eprintln!(
-                "[cef-rs] Renderer terminated: browser={:?} status={} code={} (0x{:08X}) reason={:?}",
-                self.state.browser,
-                status.get_raw(),
-                error_code,
-                error_code as u32,
-                reason
-            );
             if let Some(registry)=self.state.registry.upgrade(){
+                registry.record_diagnostic(cef_rs_core::ports::DiagnosticEvent::new(
+                    Some(self.state.browser),
+                    cef_rs_core::ports::DiagnosticLevel::Error,
+                    cef_rs_core::ports::DiagnosticKind::Renderer,
+                    Some(error_code),
+                    format!(
+                        "renderer terminated status={} code={} (0x{:08X}) reason={}",
+                        status.get_raw(),
+                        error_code,
+                        error_code as u32,
+                        reason
+                    ),
+                ));
                 registry.renderer_event(self.state.browser,BrowserEvent::RendererTerminated{native_status:status.get_raw(),code:Some(error_code)});
             }
         }
@@ -169,7 +236,7 @@ wrap_request_handler! {
             _browser: Option<&mut Browser>,
             cert_error: Errorcode,
             request_url: Option<&CefString>,
-            _ssl_info: Option<&mut Sslinfo>,
+            ssl_info: Option<&mut Sslinfo>,
             callback: Option<&mut Callback>,
         ) -> ::std::os::raw::c_int {
             if let Some(svc) = self.state.effective_host_capabilities().certificate {
@@ -177,6 +244,14 @@ wrap_request_handler! {
                 else {
                     return 0;
                 };
+                let (
+                    cert_subject,
+                    cert_issuer,
+                    cert_sha256_hex,
+                    cert_valid_start_unix,
+                    cert_valid_expiry_unix,
+                    is_self_signed,
+                ) = extract_ssl_cert_details(ssl_info);
                 let _guard = registry.host_requests.enter_callback();
                 match registry.host_requests.register_certificate(
                     self.state.browser,
@@ -188,6 +263,12 @@ wrap_request_handler! {
                                 id,
                                 cert_error: cert_error.get_raw(),
                                 request_url: request_url.map(ToString::to_string).unwrap_or_default(),
+                                cert_subject,
+                                cert_issuer,
+                                cert_sha256_hex,
+                                cert_valid_start_unix,
+                                cert_valid_expiry_unix,
+                                is_self_signed,
                             },
                         );
                         1

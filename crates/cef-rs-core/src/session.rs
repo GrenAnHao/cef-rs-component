@@ -222,6 +222,7 @@ impl Session {
                     | BrowserCommand::DragTarget(_)
                     | BrowserCommand::FinishOutboundDrag(_)
                     | BrowserCommand::FinishOsrDrag(_)
+                    | BrowserCommand::RecoverGpuCapture
             )
         {
             return Err(EngineError::InvalidRequest);
@@ -579,7 +580,9 @@ impl Session {
             | BrowserEvent::FocusedNodeChanged(_)
             | BrowserEvent::UncaughtJsException(_)
             | BrowserEvent::ResourceResponseObserved(_)
-            | BrowserEvent::ResourceLoadCompleted(_) => {}
+            | BrowserEvent::ResourceLoadCompleted(_)
+            | BrowserEvent::GpuCaptureRecovered
+            | BrowserEvent::GpuCaptureRecoveryFailed { .. } => {}
             _ => return false,
         }
         true

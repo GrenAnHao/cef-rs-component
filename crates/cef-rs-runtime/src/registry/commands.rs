@@ -1,6 +1,7 @@
 use super::*;
 
 impl UiRegistry {
+    #[allow(clippy::type_complexity)]
     pub(in crate::registry) fn take_command(
         &self,
         envelope: CommandEnvelope,
@@ -106,57 +107,53 @@ impl UiRegistry {
             None
         };
         let mut pre_mouse_dispatched = 0u64;
-        let result = if let Some((command, native, viewport, client_state)) = accepted {
-            if let Some(native) = native {
-                if !pre_moves.is_empty()
-                    && let Some(ledger_ref) = ledger.as_mut()
-                    && let Some(host) = native.host()
+        let result = if let Some((command, Some(native), viewport, client_state)) = accepted {
+            if !pre_moves.is_empty()
+                && let Some(ledger_ref) = ledger.as_mut()
+                && let Some(host) = native.host()
+            {
+                pre_mouse_dispatched = dispatch_fast_pointer_batch(
+                    pre_moves,
+                    ledger_ref,
+                    &host,
+                    &self.audit,
+                    osr_drag_active,
+                );
+            }
+            if let (Some(input), Some(ledger)) = (&input_event, &mut ledger) {
+                native.host().ok_or(EngineError::Closed).and_then(|host| {
+                    crate::input::validate_file_drag_viewport(input, viewport.get())?;
+                    ledger.dispatch_with_drag_gate(input, &host, &self.audit, osr_drag_active)
+                })
+            } else if let (Some(touch), Some(ledger)) = (&touch_event, &mut ledger) {
+                native
+                    .host()
+                    .ok_or(EngineError::Closed)
+                    .and_then(|host| ledger.dispatch_touch(touch, &host, &self.audit))
+            } else if let (Some(drag), Some(ledger)) = (&drag_target, &mut ledger) {
+                let osr_drag_data = self.outbound_drags.cloned_drag_data_for_browser(browser);
+                let res = native.host().ok_or(EngineError::Closed).and_then(|host| {
+                    ledger.dispatch_drag_target(drag, osr_drag_data, &host, &self.audit)
+                });
+                if res.is_ok()
+                    && matches!(
+                        drag,
+                        cef_rs_core::inbound_drag::InboundDragCommand::Leave
+                            | cef_rs_core::inbound_drag::InboundDragCommand::Drop { .. }
+                    )
                 {
-                    pre_mouse_dispatched = dispatch_fast_pointer_batch(
-                        pre_moves,
-                        ledger_ref,
-                        &host,
-                        &self.audit,
-                        osr_drag_active,
-                    );
+                    self.reset_drag_target_op(browser);
                 }
-                if let (Some(input), Some(ledger)) = (&input_event, &mut ledger) {
-                    native.host().ok_or(EngineError::Closed).and_then(|host| {
-                        crate::input::validate_file_drag_viewport(input, viewport.get())?;
-                        ledger.dispatch_with_drag_gate(input, &host, &self.audit, osr_drag_active)
-                    })
-                } else if let (Some(touch), Some(ledger)) = (&touch_event, &mut ledger) {
-                    native
-                        .host()
-                        .ok_or(EngineError::Closed)
-                        .and_then(|host| ledger.dispatch_touch(touch, &host, &self.audit))
-                } else if let (Some(drag), Some(ledger)) = (&drag_target, &mut ledger) {
-                    let osr_drag_data = self.outbound_drags.cloned_drag_data_for_browser(browser);
-                    let res = native.host().ok_or(EngineError::Closed).and_then(|host| {
-                        ledger.dispatch_drag_target(drag, osr_drag_data, &host, &self.audit)
-                    });
-                    if res.is_ok()
-                        && matches!(
-                            drag,
-                            cef_rs_core::inbound_drag::InboundDragCommand::Leave
-                                | cef_rs_core::inbound_drag::InboundDragCommand::Drop { .. }
-                        )
-                    {
-                        self.reset_drag_target_op(browser);
-                    }
-                    res
-                } else {
-                    command.execute(&mut NativeBrowserEngine {
-                        browser,
-                        native: &native,
-                        viewport: &viewport,
-                        audit: &self.audit,
-                        registry: self,
-                        client_state: client_state.as_deref(),
-                    })
-                }
+                res
             } else {
-                Err(EngineError::Closed)
+                command.execute(&mut NativeBrowserEngine {
+                    browser,
+                    native: &native,
+                    viewport: &viewport,
+                    audit: &self.audit,
+                    registry: self,
+                    client_state: client_state.as_deref(),
+                })
             }
         } else {
             Err(EngineError::Closed)
@@ -207,15 +204,11 @@ impl UiRegistry {
                     entry.restore_input(ledger);
                 }
                 entry.input_outstanding.remove(&id.sequence);
-                if failed.is_some() {
-                    if let Some(executor) = self.executor() {
-                        let _ = Self::queue_reset(
-                            browser,
-                            entry,
-                            &executor,
-                            InputResetReason::Rejected,
-                        );
-                    }
+                if failed.is_some()
+                    && let Some(executor) = self.executor()
+                {
+                    let _ =
+                        Self::queue_reset(browser, entry, &executor, InputResetReason::Rejected);
                 }
                 // Reentrant execution of a later task cannot move its session
                 // token until all earlier native input has actually returned.

@@ -21,8 +21,8 @@ fn enabled() -> bool {
 }
 
 thread_local! {
-    static PENDING: RefCell<BTreeMap<BrowserId, PrintDialogCallback>> = RefCell::new(BTreeMap::new());
-    static JOB: RefCell<Option<(BrowserId, String, u64, u64)>> = RefCell::new(None);
+    static PENDING: RefCell<BTreeMap<BrowserId, PrintDialogCallback>> = const { RefCell::new(BTreeMap::new()) };
+    static JOB: RefCell<Option<(BrowserId, String, u64, u64)>> = const { RefCell::new(None) };
 }
 
 /// Pre-approve exactly one print job. CEF has no job cancel, so this decision

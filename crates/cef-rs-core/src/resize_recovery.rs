@@ -69,7 +69,7 @@ impl ResizeRecovery {
     /// declaring exhaustion before the final request has had its 100 ms
     /// response window.
     pub fn cooldown_elapsed(&self, now: Instant) -> bool {
-        self.next_request.map_or(true, |next| now >= next)
+        self.next_request.is_none_or(|next| now >= next)
     }
 }
 

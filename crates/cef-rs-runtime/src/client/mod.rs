@@ -2,6 +2,7 @@
 //! owned events; they never borrow any host UI state and never hold a lock across a call into
 //! the host.
 #![cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#![allow(clippy::too_many_arguments)]
 
 use std::sync::{
     Arc, Mutex, Weak,

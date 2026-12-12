@@ -315,18 +315,18 @@ wrap_audio_handler! {
             };
             let ch_len = channel_count as usize;
             let frame_len = frames as usize;
-            let mut packet = Vec::with_capacity(ch_len);
-            for idx in 0..ch_len {
+            let mut slices: [&[f32]; MAX_AUDIO_CHANNELS as usize] =
+                [&[]; MAX_AUDIO_CHANNELS as usize];
+            for (idx, slot) in slices.iter_mut().take(ch_len).enumerate() {
                 // SAFETY: CEF guarantees `data` points to `channels` planar buffers each with
                 // `frames` valid `f32` samples for the duration of `OnAudioStreamPacket`.
                 let ptr = unsafe { *data.add(idx) };
                 if ptr.is_null() {
                     return;
                 }
-                let slice = unsafe { std::slice::from_raw_parts(ptr, frame_len) };
-                packet.push(slice.to_vec());
+                *slot = unsafe { std::slice::from_raw_parts(ptr, frame_len) };
             }
-            svc.on_stream_packet(self.state.browser, &packet, pts);
+            svc.on_stream_packet_slices(self.state.browser, &slices[..ch_len], pts);
         }
 
         fn on_audio_stream_stopped(&self, _browser: Option<&mut Browser>) {

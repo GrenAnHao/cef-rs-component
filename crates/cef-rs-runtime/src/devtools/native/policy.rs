@@ -196,11 +196,10 @@ wrap_resource_request_handler! {
             _response: Option<&mut Response>,
             new_url: Option<&mut CefString>,
         ) {
-            if let Some(new_url) = new_url {
-                if !is_internal_devtools_resource(&new_url.to_string()) {
+            if let Some(new_url) = new_url
+                && !is_internal_devtools_resource(&new_url.to_string()) {
                     *new_url = CefString::from("about:blank");
                 }
-            }
         }
 
         fn on_protocol_execution(
@@ -280,13 +279,11 @@ wrap_jsdialog_handler! {
             // No writable suppression flag: false would invoke default UI.
             // Fault remains even if this callback can be answered negatively.
             life.book.fault();
-            if on_ui {
-                if let Some(callback)=callback {
-                    if unsafe {(*ImplJsdialogCallback::get_raw(callback)).cont.is_some()} {
+            if on_ui
+                && let Some(callback)=callback
+                    && unsafe {(*ImplJsdialogCallback::get_raw(callback)).cont.is_some()} {
                         life.policy_native_call();callback.cont(0,None);
                     }
-                }
-            }
             1
         }
         fn on_before_unload_dialog(&self, browser: Option<&mut Browser>, _message_text: Option<&CefString>,

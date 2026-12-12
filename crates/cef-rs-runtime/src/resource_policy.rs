@@ -4,15 +4,21 @@
 use crate::{client::BrowserClientState, policy_native::NativePolicy};
 use cef::*;
 use cef_rs_core::{
-    contracts::{BrowserId, ResourceLoadCompleteInfo, ResourceResponseInfo, truncate_utf8_bytes},
+    contracts::{
+        BrowserId, MAX_FRAME_ID_BYTES, ResourceLoadCompleteInfo, ResourceResponseInfo,
+        truncate_utf8_bytes,
+    },
     custom_schemes::{
-        InterceptAction, InterceptRequest, MAX_INTERCEPT_HEADERS, MAX_INTERCEPT_POST_BODY_BYTES,
-        MAX_SCHEME_ASSET_BYTES, ResourceInterceptor, ResponseBodyFilter, ResponseFilterStep,
-        validate_intercept_header, validate_mime_type,
+        DynamicResourceStream, InterceptAction, InterceptRequest, InterceptResourceType,
+        MAX_INTERCEPT_HEADERS, MAX_INTERCEPT_POST_BODY_BYTES, MAX_INTERCEPT_REMOVE_HEADERS,
+        MAX_INTERCEPT_REQUEST_HEADERS, MAX_INTERCEPT_UPLOAD_FILES, MAX_SCHEME_ASSET_BYTES,
+        ResourceInterceptor, ResponseBodyFilter, ResponseFilterStep, UploadedFileRef,
+        validate_intercept_header, validate_intercept_header_name, validate_mime_type,
     },
     host_capabilities::{CookieAccessPolicy, ProtocolExecutionDecision},
     ports::{BrowserEvent, EXT_EVENT_RESOURCE_OBSERVE, PolicyAction},
 };
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 struct InterceptedResponse {
@@ -22,36 +28,167 @@ struct InterceptedResponse {
     body: Vec<u8>,
 }
 
-fn extract_post_body(request: &Request) -> Option<Vec<u8>> {
-    let post_data = request.post_data()?;
-    let count = post_data.element_count().min(32);
+struct PostPayloadSnapshot {
+    post_body: Option<Vec<u8>>,
+    post_body_truncated: bool,
+    post_body_total_bytes: Option<u64>,
+    uploaded_files: Vec<UploadedFileRef>,
+}
+
+fn extract_post_payload(request: &Request) -> PostPayloadSnapshot {
+    let mut snapshot = PostPayloadSnapshot {
+        post_body: None,
+        post_body_truncated: false,
+        post_body_total_bytes: None,
+        uploaded_files: Vec::new(),
+    };
+    let Some(post_data) = request.post_data() else {
+        return snapshot;
+    };
+    let count = post_data.element_count().min(MAX_INTERCEPT_UPLOAD_FILES);
     if count == 0 {
-        return None;
+        return snapshot;
     }
     let mut elements = vec![None; count];
     post_data.elements(Some(&mut elements));
     let mut body = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut saw_bytes = false;
     for elem in elements.into_iter().flatten() {
-        if elem.get_type() != PostdataelementType::BYTES {
-            continue;
-        }
-        let len = elem.bytes_count();
-        if len == 0 {
-            continue;
-        }
-        let take = len.min(MAX_INTERCEPT_POST_BODY_BYTES.saturating_sub(body.len()));
-        if take == 0 {
-            break;
-        }
-        let mut chunk = vec![0u8; take];
-        let copied = elem.bytes(take, chunk.as_mut_ptr());
-        chunk.truncate(copied.min(take));
-        body.extend_from_slice(&chunk);
-        if body.len() >= MAX_INTERCEPT_POST_BODY_BYTES {
-            break;
+        match elem.get_type() {
+            PostdataelementType::BYTES => {
+                let len = elem.bytes_count();
+                if len == 0 {
+                    continue;
+                }
+                saw_bytes = true;
+                total_bytes = total_bytes.saturating_add(len as u64);
+                let remaining = MAX_INTERCEPT_POST_BODY_BYTES.saturating_sub(body.len());
+                if remaining > 0 {
+                    let take = len.min(remaining);
+                    let mut chunk = vec![0u8; take];
+                    let copied = elem.bytes(take, chunk.as_mut_ptr());
+                    chunk.truncate(copied.min(take));
+                    body.extend_from_slice(&chunk);
+                }
+                if total_bytes > MAX_INTERCEPT_POST_BODY_BYTES as u64 {
+                    snapshot.post_body_truncated = true;
+                }
+            }
+            PostdataelementType::FILE => {
+                if snapshot.uploaded_files.len() >= MAX_INTERCEPT_UPLOAD_FILES {
+                    continue;
+                }
+                let raw_path = CefString::from(&elem.file()).to_string();
+                if raw_path.is_empty() || raw_path.contains('\0') {
+                    continue;
+                }
+                let path = PathBuf::from(&raw_path);
+                let size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+                snapshot
+                    .uploaded_files
+                    .push(UploadedFileRef { path, size_bytes });
+            }
+            _ => {}
         }
     }
-    (!body.is_empty()).then_some(body)
+    if saw_bytes {
+        snapshot.post_body_total_bytes = Some(total_bytes);
+    }
+    if !body.is_empty() {
+        snapshot.post_body = Some(body);
+    }
+    snapshot
+}
+
+fn extract_request_headers(request: &Request) -> Vec<(String, String)> {
+    let mut map = CefStringMultimap::new();
+    request.header_map(Some(&mut map));
+    let mut out = Vec::new();
+    for (k, vals) in map {
+        for v in vals {
+            if out.len() >= MAX_INTERCEPT_REQUEST_HEADERS {
+                return out;
+            }
+            out.push((k.clone(), v));
+        }
+    }
+    out
+}
+
+fn map_resource_type(rt: ResourceType) -> InterceptResourceType {
+    if rt == ResourceType::MAIN_FRAME {
+        InterceptResourceType::MainFrame
+    } else if rt == ResourceType::SUB_FRAME {
+        InterceptResourceType::SubFrame
+    } else if rt == ResourceType::STYLESHEET {
+        InterceptResourceType::Stylesheet
+    } else if rt == ResourceType::SCRIPT {
+        InterceptResourceType::Script
+    } else if rt == ResourceType::IMAGE {
+        InterceptResourceType::Image
+    } else if rt == ResourceType::FONT_RESOURCE {
+        InterceptResourceType::FontResource
+    } else if rt == ResourceType::SUB_RESOURCE {
+        InterceptResourceType::SubResource
+    } else if rt == ResourceType::OBJECT {
+        InterceptResourceType::Object
+    } else if rt == ResourceType::MEDIA {
+        InterceptResourceType::Media
+    } else if rt == ResourceType::WORKER {
+        InterceptResourceType::Worker
+    } else if rt == ResourceType::SHARED_WORKER {
+        InterceptResourceType::SharedWorker
+    } else if rt == ResourceType::PREFETCH {
+        InterceptResourceType::Prefetch
+    } else if rt == ResourceType::FAVICON {
+        InterceptResourceType::Favicon
+    } else if rt == ResourceType::XHR {
+        InterceptResourceType::Xhr
+    } else if rt == ResourceType::PING {
+        InterceptResourceType::Ping
+    } else if rt == ResourceType::SERVICE_WORKER {
+        InterceptResourceType::ServiceWorker
+    } else if rt == ResourceType::CSP_REPORT {
+        InterceptResourceType::CspReport
+    } else if rt == ResourceType::PLUGIN_RESOURCE {
+        InterceptResourceType::PluginResource
+    } else if rt == ResourceType::NAVIGATION_PRELOAD_MAIN_FRAME {
+        InterceptResourceType::NavigationPreloadMainFrame
+    } else if rt == ResourceType::NAVIGATION_PRELOAD_SUB_FRAME {
+        InterceptResourceType::NavigationPreloadSubFrame
+    } else {
+        InterceptResourceType::Unknown
+    }
+}
+
+fn remove_request_headers(request: &Request, remove: &[String]) {
+    let valid_remove: Vec<String> = remove
+        .iter()
+        .take(MAX_INTERCEPT_REMOVE_HEADERS)
+        .filter(|name| validate_intercept_header_name(name))
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    if valid_remove.is_empty() {
+        return;
+    }
+    let mut current = CefStringMultimap::new();
+    request.header_map(Some(&mut current));
+    let mut updated = CefStringMultimap::new();
+    let mut changed = false;
+    for (k, vals) in current {
+        let lower = k.to_ascii_lowercase();
+        if valid_remove.iter().any(|r| r == &lower) {
+            changed = true;
+            continue;
+        }
+        for v in vals {
+            let _ = updated.append(&k, &v);
+        }
+    }
+    if changed {
+        request.set_header_map(Some(&mut updated));
+    }
 }
 
 fn build_response_info(
@@ -142,10 +279,19 @@ pub(crate) fn browser_handler(
         main_navigation,
         false,
         Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
     )
 }
 pub(crate) fn context_handler(policy: Arc<NativePolicy>) -> ResourceRequestHandler {
-    RuntimeResourcePolicy::new(policy, None, None, false, false, Arc::new(Mutex::new(None)))
+    RuntimeResourcePolicy::new(
+        policy,
+        None,
+        None,
+        false,
+        false,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
+    )
 }
 pub(crate) fn popup_handler(
     policy: Arc<NativePolicy>,
@@ -159,6 +305,7 @@ pub(crate) fn popup_handler(
         main_navigation,
         main_navigation,
         Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
     )
 }
 
@@ -170,6 +317,7 @@ wrap_resource_request_handler! {
         main_navigation: bool,
         allow_about_blank_nav: bool,
         intercepted_response: Arc<Mutex<Option<InterceptedResponse>>>,
+        streamed_response: Arc<Mutex<Option<Box<dyn DynamicResourceStream>>>>,
     }
     impl ResourceRequestHandler {
         fn cookie_access_filter(
@@ -182,26 +330,14 @@ wrap_resource_request_handler! {
                 .map(|policy| crate::profile_cookies::cookie_access_filter(self.browser, policy))
         }
 
-        fn on_before_resource_load(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+        fn on_before_resource_load(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>,
             request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue {
             let Some(request) = request else {
                 self.policy.deny(self.browser, PolicyAction::Resource);
                 return ReturnValue::CANCEL;
             };
             let url = CefString::from(&request.url()).to_string();
-            let allowed = match self.state.as_ref() {
-                Some(state) => state.allows_resource(&url, self.main_navigation),
-                None => {
-                    self.policy.rules.allows_network(&url)
-                        || self.policy.allows_chrome_internal_url(&url)
-                        || self.policy.rules.allows_open_web_blob(&url)
-                        || self.policy.rules.allows_open_web_data(&url)
-                        || (!self.main_navigation
-                            && self.policy.rules.allows_open_web_blank(&url, true, false))
-                        || (self.allow_about_blank_nav && url == "about:blank")
-                }
-            };
-            if !allowed {
+            if !self.is_url_allowed(&url) {
                 self.policy.deny(self.browser, PolicyAction::Resource);
                 return ReturnValue::CANCEL;
             }
@@ -226,13 +362,31 @@ wrap_resource_request_handler! {
             }
             if let Some(interceptor) = self.effective_interceptor() {
                 let method = CefString::from(&request.method()).to_string();
-                let post_body = extract_post_body(request);
-                match interceptor.intercept(&InterceptRequest {
+                let payload = extract_post_payload(request);
+                let headers = extract_request_headers(request);
+                let referrer = CefString::from(&request.referrer_url()).to_string();
+                let referrer_url = (!referrer.is_empty()).then_some(referrer);
+                let resource_type = map_resource_type(request.resource_type());
+                let frame_id = frame.as_ref().map(|f| {
+                    truncate_utf8_bytes(
+                        &CefString::from(&f.identifier()).to_string(),
+                        MAX_FRAME_ID_BYTES,
+                    )
+                });
+                let intercept_req = InterceptRequest {
                     url,
                     method,
                     is_main_frame: self.main_navigation,
-                    post_body,
-                }) {
+                    post_body: payload.post_body,
+                    post_body_truncated: payload.post_body_truncated,
+                    post_body_total_bytes: payload.post_body_total_bytes,
+                    uploaded_files: payload.uploaded_files,
+                    headers,
+                    referrer_url,
+                    resource_type,
+                    frame_id,
+                };
+                match interceptor.intercept(&intercept_req) {
                     InterceptAction::Continue => {}
                     InterceptAction::Cancel => {
                         return ReturnValue::CANCEL;
@@ -247,6 +401,27 @@ wrap_resource_request_handler! {
                                 );
                             }
                         }
+                    }
+                    InterceptAction::ModifyHeaders { set, remove } => {
+                        if !remove.is_empty() {
+                            remove_request_headers(request, &remove);
+                        }
+                        for (name, value) in set.into_iter().take(MAX_INTERCEPT_HEADERS) {
+                            if validate_intercept_header(&name, &value) {
+                                request.set_header_by_name(
+                                    Some(&CefString::from(name.as_str())),
+                                    Some(&CefString::from(value.as_str())),
+                                    1,
+                                );
+                            }
+                        }
+                    }
+                    InterceptAction::Redirect(target) => {
+                        if !self.is_url_allowed(&target) {
+                            self.policy.deny(self.browser, PolicyAction::Redirect);
+                            return ReturnValue::CANCEL;
+                        }
+                        request.set_url(Some(&CefString::from(target.as_str())));
                     }
                     InterceptAction::Respond {
                         status_code,
@@ -276,6 +451,15 @@ wrap_resource_request_handler! {
                                 body,
                             });
                     }
+                    InterceptAction::Stream => {
+                        let Some(stream) = interceptor.stream_response(&intercept_req) else {
+                            return ReturnValue::CANCEL;
+                        };
+                        *self
+                            .streamed_response
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
+                    }
                 }
             }
             // cef-rs's default here is CANCEL, unlike the C++ default.
@@ -288,18 +472,24 @@ wrap_resource_request_handler! {
             _frame: Option<&mut Frame>,
             _request: Option<&mut Request>,
         ) -> Option<ResourceHandler> {
-            self.intercepted_response
+            if let Some(resp) = self
+                .intercepted_response
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
-                .map(|resp| {
-                    crate::scheme_handlers::memory_resource_handler(
-                        resp.status_code,
-                        resp.mime_type,
-                        resp.headers,
-                        resp.body,
-                    )
-                })
+            {
+                return Some(crate::scheme_handlers::memory_resource_handler(
+                    resp.status_code,
+                    resp.mime_type,
+                    resp.headers,
+                    resp.body,
+                ));
+            }
+            self.streamed_response
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map(crate::scheme_handlers::dynamic_stream_resource_handler)
         }
 
         fn on_resource_redirect(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
@@ -450,6 +640,21 @@ wrap_resource_request_handler! {
 }
 
 impl RuntimeResourcePolicy {
+    fn is_url_allowed(&self, url: &str) -> bool {
+        match self.state.as_ref() {
+            Some(state) => state.allows_resource(url, self.main_navigation),
+            None => {
+                self.policy.rules.allows_network(url)
+                    || self.policy.allows_chrome_internal_url(url)
+                    || self.policy.rules.allows_open_web_blob(url)
+                    || self.policy.rules.allows_open_web_data(url)
+                    || (!self.main_navigation
+                        && self.policy.rules.allows_open_web_blank(url, true, false))
+                    || (self.allow_about_blank_nav && url == "about:blank")
+            }
+        }
+    }
+
     fn effective_interceptor(&self) -> Option<Arc<dyn ResourceInterceptor>> {
         self.state
             .as_ref()

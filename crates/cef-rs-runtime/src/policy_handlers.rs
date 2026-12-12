@@ -294,12 +294,11 @@ wrap_download_handler! {
                     registry.audit_ref(),
                     &caps,
                 );
-            } else if state == DownloadState::InProgress {
-                if let Some(callback) = callback {
+            } else if state == DownloadState::InProgress
+                && let Some(callback) = callback {
                     self.state.audit_native();
                     callback.cancel();
                 }
-            }
         }
     }
 }

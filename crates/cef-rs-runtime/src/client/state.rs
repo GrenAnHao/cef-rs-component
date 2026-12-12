@@ -1,6 +1,7 @@
 use super::*;
 
 impl BrowserClientState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         browser: BrowserId,
         viewport: Arc<ViewportState>,

@@ -328,10 +328,9 @@ impl UiRegistry {
                     .post_while_draining(TaskPayload::PolicyEvents { browser })
                     .is_err()
             })
+            && let Some(entry) = self.lock().browsers.get_mut(&browser)
         {
-            if let Some(entry) = self.lock().browsers.get_mut(&browser) {
-                entry.policy_posted = false;
-            }
+            entry.policy_posted = false;
         }
     }
 
@@ -370,6 +369,17 @@ impl UiRegistry {
                 )
         });
         if live {
+            let code = match &error {
+                EngineError::Capture { code, .. } | EngineError::Backend { code } => *code,
+                _ => None,
+            };
+            self.record_diagnostic(cef_rs_core::ports::DiagnosticEvent::new(
+                Some(browser),
+                cef_rs_core::ports::DiagnosticLevel::Error,
+                cef_rs_core::ports::DiagnosticKind::Capture,
+                code,
+                format!("capture failed: {error:?}"),
+            ));
             self.emit(browser, BrowserEvent::CaptureFailed(error));
         }
     }

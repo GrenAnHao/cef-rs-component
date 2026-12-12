@@ -328,35 +328,32 @@ pub fn validate_allowlisted_switch(switch: &CliSwitch) -> Result<(), ConfigError
     if FORBIDDEN_SWITCH_NAMES.contains(&name) || !ALLOWLISTED_SWITCH_NAMES.contains(&name) {
         return Err(ConfigError::ForbiddenSwitch);
     }
-    if name == "use-adapter-luid" {
-        if switch
+    if name == "use-adapter-luid"
+        && switch
             .value
             .as_deref()
             .and_then(parse_adapter_luid_switch)
             .is_none()
-        {
-            return Err(ConfigError::ForbiddenSwitch);
-        }
+    {
+        return Err(ConfigError::ForbiddenSwitch);
     }
-    if let Some(value) = &switch.value {
-        if value.is_empty()
+    if let Some(value) = &switch.value
+        && (value.is_empty()
             || value.len() > MAX_SWITCH_VALUE_BYTES
-            || value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
-        {
-            return Err(ConfigError::ForbiddenSwitch);
-        }
+            || value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n'))
+    {
+        return Err(ConfigError::ForbiddenSwitch);
     }
     Ok(())
 }
 
 fn validate_setting_text(value: &Option<String>, error: ConfigError) -> Result<(), ConfigError> {
-    if let Some(text) = value {
-        if text.trim().is_empty()
+    if let Some(text) = value
+        && (text.trim().is_empty()
             || text.len() > MAX_SETTING_TEXT_BYTES
-            || text.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
-        {
-            return Err(error);
-        }
+            || text.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n'))
+    {
+        return Err(error);
     }
     Ok(())
 }
@@ -1070,19 +1067,18 @@ impl BrowserOptions {
     }
 
     pub fn validate(&self) -> Result<(), CreateError> {
-        if let Some(fps) = self.windowless_frame_rate {
-            if !(MIN_WINDOWLESS_FRAME_RATE..=MAX_WINDOWLESS_FRAME_RATE).contains(&fps) {
-                return Err(CreateError::InvalidOptions);
-            }
+        if let Some(fps) = self.windowless_frame_rate
+            && !(MIN_WINDOWLESS_FRAME_RATE..=MAX_WINDOWLESS_FRAME_RATE).contains(&fps)
+        {
+            return Err(CreateError::InvalidOptions);
         }
-        if let Some(encoding) = &self.default_encoding {
-            if encoding.trim().is_empty()
+        if let Some(encoding) = &self.default_encoding
+            && (encoding.trim().is_empty()
                 || encoding.len() > MAX_ENCODING_BYTES
                 || !encoding.is_ascii()
-                || encoding.bytes().any(|b| b < 0x20 || b == 0x7f)
-            {
-                return Err(CreateError::InvalidOptions);
-            }
+                || encoding.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(CreateError::InvalidOptions);
         }
         if self.console_policy.max_message_bytes > MAX_CONSOLE_MESSAGE_BYTES
             || (self.console_policy.enabled && self.console_policy.max_message_bytes == 0)

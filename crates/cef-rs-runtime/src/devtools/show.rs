@@ -7,18 +7,21 @@ use cef::{BrowserSettings, RuntimeStyle, WindowInfo};
 /// The component Browser itself is windowless OSR, so the auxiliary surface
 /// must be requested as a real popup with that parent as its owner.
 pub(crate) fn window_info(parent: usize, title: &str) -> WindowInfo {
-    let mut info = WindowInfo::default();
-    info.windowless_rendering_enabled = 0;
-    info.runtime_style = RuntimeStyle::CHROME;
+    let info = WindowInfo {
+        windowless_rendering_enabled: 0,
+        runtime_style: RuntimeStyle::CHROME,
+        ..Default::default()
+    };
     info.set_as_popup(cef::sys::HWND(parent as *mut cef::sys::HWND__), title)
 }
 
 /// Default settings with an explicit zero windowless frame rate: the auxiliary
 /// browser is windowed and must not inherit OSR frame pacing.
 pub(crate) fn settings() -> BrowserSettings {
-    let mut settings = BrowserSettings::default();
-    settings.windowless_frame_rate = 0;
-    settings
+    BrowserSettings {
+        windowless_frame_rate: 0,
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]

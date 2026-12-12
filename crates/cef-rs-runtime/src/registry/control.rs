@@ -350,9 +350,9 @@ pub(crate) fn wake_frames(
     ui: &Arc<dyn UiDispatcher>,
     ticket: Option<WakeTicket>,
 ) {
-    if let Some(ticket) = ticket {
-        if ui.wake().is_err() {
-            mailbox.wake_failed(ticket);
-        }
+    if let Some(ticket) = ticket
+        && ui.wake().is_err()
+    {
+        mailbox.wake_failed(ticket);
     }
 }

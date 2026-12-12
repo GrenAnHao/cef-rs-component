@@ -431,6 +431,58 @@ impl BrowserEngine for NativeBrowserEngine<'_> {
                     feature_state,
                 ));
             }
+            BrowserCommand::RecoverGpuCapture => {
+                let (capture, store) = {
+                    let state = self.registry.lock();
+                    let Some(entry) = state.browsers.get(&self.browser) else {
+                        return Err(EngineError::Closed);
+                    };
+                    (entry.capture.clone(), entry.store.clone())
+                };
+                let Some(capture) = capture else {
+                    return Err(EngineError::NotReady);
+                };
+                match capture.recover_gpu_device() {
+                    Ok(()) => {
+                        if let Ok(wake) = store.invalidate(SurfaceKind::View) {
+                            wake_frames(&store, &self.registry.ui, wake);
+                        }
+                        self.audit.record();
+                        host.invalidate(PaintElementType::VIEW);
+                        self.registry
+                            .record_diagnostic(cef_rs_core::ports::DiagnosticEvent::new(
+                                Some(self.browser),
+                                cef_rs_core::ports::DiagnosticLevel::Info,
+                                cef_rs_core::ports::DiagnosticKind::GpuRecovery,
+                                None,
+                                "OSR D3D11 capture device recovered and invalidated",
+                            ));
+                        self.registry
+                            .navigation_event(self.browser, BrowserEvent::GpuCaptureRecovered);
+                    }
+                    Err(err) => {
+                        let code = match err {
+                            EngineError::Capture { code, .. } | EngineError::Backend { code } => {
+                                code
+                            }
+                            _ => None,
+                        };
+                        self.registry
+                            .record_diagnostic(cef_rs_core::ports::DiagnosticEvent::new(
+                                Some(self.browser),
+                                cef_rs_core::ports::DiagnosticLevel::Error,
+                                cef_rs_core::ports::DiagnosticKind::GpuRecovery,
+                                code,
+                                format!("OSR D3D11 capture recovery failed: {err:?}"),
+                            ));
+                        self.registry.navigation_event(
+                            self.browser,
+                            BrowserEvent::GpuCaptureRecoveryFailed { code },
+                        );
+                        return Err(err);
+                    }
+                }
+            }
             BrowserCommand::TouchEvent(_) | BrowserCommand::DragTarget(_) => {
                 return Err(EngineError::InvalidRequest);
             }

@@ -82,6 +82,7 @@ pub struct CaptureDiagnostics {
     pub staging_bytes: u64,
     pub staging_peak: u64,
     pub live_imports: u64,
+    pub recoveries: u64,
     pub native_resources_live: bool,
     pub retired: bool,
     pub abandoned: bool,
@@ -103,6 +104,8 @@ pub(crate) fn gpu_disabled_by_env() -> bool {
 struct State {
     owner: u64,
     backend: Option<RenderPreference>,
+    target_adapter_luid: Option<(i32, u32)>,
+    export_mode: SharedTextureExportMode,
     shared_texture_output: bool,
     allow_software_fallback: bool,
     retired: bool,
@@ -193,6 +196,8 @@ impl CaptureEndpoint {
             state: Mutex::new(State {
                 owner: 0,
                 backend: None,
+                target_adapter_luid: None,
+                export_mode: SharedTextureExportMode::D3d11KeyedMutex,
                 shared_texture_output: false,
                 allow_software_fallback: false,
                 retired: false,
@@ -285,12 +290,79 @@ impl CaptureEndpoint {
         } else {
             backend
         };
+        {
+            let mut state = self.lock();
+            state.target_adapter_luid = target_adapter_luid;
+            state.export_mode = export_mode;
+        }
         let gpu_enabled = self.prepare_with(
             effective_backend,
             backend == RenderPreference::Auto,
             move |owner| D3d11Capture::new_with_options(owner, target_adapter_luid, export_mode),
         )?;
         Ok(gpu_enabled)
+    }
+
+    /// Rebuilds the hardware D3D11 receive device and shared texture pool on the
+    /// CEF UI thread after a device-loss (`DXGI_ERROR_DEVICE_REMOVED`) fault.
+    pub(crate) fn recover_gpu_device(&self) -> Result<(), EngineError> {
+        if cef::currently_on(cef::ThreadId::UI) == 0 {
+            return Err(EngineError::WrongThread);
+        }
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(EngineError::Closed);
+        }
+        let (owner, target_luid, export_mode, old_gpu) = {
+            let mut state = self.lock();
+            self.check_owner_and_live(&state)?;
+            if !matches!(
+                state.backend,
+                Some(RenderPreference::D3d11Required | RenderPreference::Auto)
+            ) {
+                return Err(CaptureFault::new(CaptureFailureKind::WrongBackend).engine());
+            }
+            if state.in_flight {
+                return Err(CaptureFault::new(CaptureFailureKind::Busy).engine());
+            }
+            let old_gpu = state.gpu.take();
+            state.in_flight = true;
+            (
+                state.owner,
+                state.target_adapter_luid,
+                state.export_mode,
+                old_gpu,
+            )
+        };
+        // Release stale COM objects and shared handles outside every lock on CEF UI.
+        drop(old_gpu);
+        let rebuilt = D3d11Capture::new_with_options(owner, target_luid, export_mode);
+        let mut state = self.lock();
+        state.in_flight = false;
+        if state.retired || self.abandoned.load(Ordering::Acquire) {
+            if let Ok(gpu) = rebuilt {
+                self.native_live.store(true, Ordering::Release);
+                std::mem::forget(gpu);
+            }
+            state.retired = true;
+            state.diagnostics.abandoned = true;
+            return Err(EngineError::Closed);
+        }
+        match rebuilt {
+            Ok(gpu) => {
+                self.native_live.store(true, Ordering::Release);
+                state.gpu = Some(gpu);
+                state.shared_texture_output = true;
+                state.diagnostics.recoveries = state.diagnostics.recoveries.saturating_add(1);
+                Ok(())
+            }
+            Err(fault) => {
+                self.native_live.store(false, Ordering::Release);
+                let err = fault.engine();
+                drop(state);
+                self.record_failure(&err);
+                Err(err)
+            }
+        }
     }
 
     #[cfg(feature = "test-support")]

@@ -606,7 +606,7 @@ fn active_popup_windows() -> Vec<(Handle, Handle)> {
         }
         let mut class_buf = [0u16; 16];
         let len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
-        if len == 6 && &class_buf[..6] == ['#', '3', '2', '7', '6', '8'].map(|c| c as u16) {
+        if len == 6 && class_buf[..6] == ['#', '3', '2', '7', '6', '8'].map(|c| c as u16) {
             let hmenu = unsafe { SendMessageW(hwnd, MN_GETHMENU, 0, 0) } as Handle;
             let out = unsafe { &mut *(lparam as *mut Vec<(Handle, Handle)>) };
             out.push((hwnd, hmenu));
@@ -786,10 +786,11 @@ impl HostInner {
             // callers may safely call cancel() re-entrantly.
             cb(obs);
             let mut active = self.active.borrow_mut();
-            if let Some(modal) = active.as_mut() {
-                if modal.token == token && modal.on_observe.is_none() {
-                    modal.on_observe = Some(cb);
-                }
+            if let Some(modal) = active.as_mut()
+                && modal.token == token
+                && modal.on_observe.is_none()
+            {
+                modal.on_observe = Some(cb);
             }
         }
     }

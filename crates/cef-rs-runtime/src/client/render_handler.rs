@@ -284,7 +284,7 @@ wrap_render_handler! {
                 let total_us =
                     self.state.frame_stats_copy_us_sum.fetch_add(copy_us, Ordering::AcqRel)
                         + copy_us;
-                if count == 1 || count % 60 == 0 {
+                if count == 1 || count.is_multiple_of(60) {
                     eprintln!(
                         "[cef-rs] Frame stats (CpuPaint): browser={:?} frames={} last_copy_us={} avg_copy_us={}",
                         self.state.browser,
@@ -509,7 +509,7 @@ wrap_render_handler! {
                     let total_us =
                         self.state.frame_stats_copy_us_sum.fetch_add(copy_us, Ordering::AcqRel)
                             + copy_us;
-                    if count == 1 || count % 60 == 0 {
+                    if count == 1 || count.is_multiple_of(60) {
                         eprintln!(
                             "[cef-rs] Frame stats (AcceleratedPaint): browser={:?} frames={} size={}x{} pool_gen={} last_copy_us={} avg_copy_us={}",
                             self.state.browser,

@@ -29,13 +29,13 @@ impl OutboundDragState {
                 operation: DragOperationMask::NONE,
             });
         }
-        let displaced = self.pending.replace(start).map(|old| OutboundDragFinish {
+
+        self.pending.replace(start).map(|old| OutboundDragFinish {
             drag_id: old.drag_id,
             x: old.x,
             y: old.y,
             operation: DragOperationMask::NONE,
-        });
-        displaced
+        })
     }
 
     pub fn update_cursor(&mut self, op: DragOperationMask) {

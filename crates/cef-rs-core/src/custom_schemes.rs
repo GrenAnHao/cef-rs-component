@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub const MAX_CUSTOM_SCHEMES: usize = 16;
 pub const MAX_SCHEME_NAME_BYTES: usize = 32;
@@ -12,6 +13,10 @@ pub const MAX_SCHEME_MEMORY_ASSETS: usize = 256;
 pub const MAX_SCHEME_ASSET_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SCHEME_TOTAL_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_INTERCEPT_HEADERS: usize = 16;
+pub const MAX_INTERCEPT_REQUEST_HEADERS: usize = 64;
+pub const MAX_INTERCEPT_REMOVE_HEADERS: usize = 32;
+pub const MAX_INTERCEPT_UPLOAD_FILES: usize = 32;
+pub const MAX_DYNAMIC_STREAM_HEADERS: usize = 32;
 pub const MAX_HEADER_NAME_BYTES: usize = 128;
 pub const MAX_HEADER_VALUE_BYTES: usize = 2048;
 pub const MAX_INTERCEPT_POST_BODY_BYTES: usize = 64 * 1024;
@@ -196,11 +201,247 @@ impl MemoryAsset {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Resolved single byte range for RFC 9110 `HTTP 206 Partial Content`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedByteRange {
+    pub start: u64,
+    pub end_inclusive: u64,
+    pub total_len: u64,
+}
+
+impl ResolvedByteRange {
+    #[must_use]
+    pub const fn content_length(&self) -> u64 {
+        self.end_inclusive - self.start + 1
+    }
+
+    #[must_use]
+    pub fn content_range_header(&self) -> String {
+        format!(
+            "bytes {}-{}/{}",
+            self.start, self.end_inclusive, self.total_len
+        )
+    }
+}
+
+/// Result of parsing an HTTP `Range` request header against a known resource length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeParseOutcome {
+    /// Absent, non-bytes unit, multi-range, or syntactically invalid (serve full `200 OK`).
+    None,
+    /// Valid single byte range within resource bounds (serve `206 Partial Content`).
+    Satisfiable(ResolvedByteRange),
+    /// Syntactically valid `bytes=` range outside resource bounds (serve `416 Range Not Satisfiable`).
+    Unsatisfiable { total_len: u64 },
+}
+
+/// Parses a single-range HTTP `Range: bytes=...` header per RFC 9110 section 14.1.2.
+#[must_use]
+pub fn parse_http_range_header(header: &str, total_len: u64) -> RangeParseOutcome {
+    let trimmed = header.trim();
+    let Some(spec) = trimmed
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("bytes="))
+        .map(|_| &trimmed[6..])
+    else {
+        return RangeParseOutcome::None;
+    };
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(',') {
+        return RangeParseOutcome::None;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return RangeParseOutcome::None;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if start_str.is_empty() && end_str.is_empty() {
+        return RangeParseOutcome::None;
+    }
+    if start_str.is_empty() {
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return RangeParseOutcome::None;
+        };
+        if suffix == 0 || total_len == 0 {
+            return RangeParseOutcome::Unsatisfiable { total_len };
+        }
+        let start = total_len.saturating_sub(suffix);
+        return RangeParseOutcome::Satisfiable(ResolvedByteRange {
+            start,
+            end_inclusive: total_len - 1,
+            total_len,
+        });
+    }
+    let Ok(start) = start_str.parse::<u64>() else {
+        return RangeParseOutcome::None;
+    };
+    if end_str.is_empty() {
+        if total_len == 0 || start >= total_len {
+            return RangeParseOutcome::Unsatisfiable { total_len };
+        }
+        return RangeParseOutcome::Satisfiable(ResolvedByteRange {
+            start,
+            end_inclusive: total_len - 1,
+            total_len,
+        });
+    }
+    let Ok(raw_end) = end_str.parse::<u64>() else {
+        return RangeParseOutcome::None;
+    };
+    if raw_end < start {
+        return RangeParseOutcome::None;
+    }
+    if total_len == 0 || start >= total_len {
+        return RangeParseOutcome::Unsatisfiable { total_len };
+    }
+    let end_inclusive = raw_end.min(total_len - 1);
+    RangeParseOutcome::Satisfiable(ResolvedByteRange {
+        start,
+        end_inclusive,
+        total_len,
+    })
+}
+
+/// Request metadata passed to [`DynamicSchemeHandler::open`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct DynamicSchemeRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub range: Option<String>,
+}
+
+impl fmt::Debug for DynamicSchemeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicSchemeRequest")
+            .field("url", &self.url)
+            .field("method", &self.method)
+            .field("header_count", &self.headers.len())
+            .field("has_range", &self.range.is_some())
+            .finish()
+    }
+}
+
+/// Response metadata returned by a [`DynamicResourceStream`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct DynamicResourceMeta {
+    pub status_code: u16,
+    pub mime_type: String,
+    pub headers: Vec<(String, String)>,
+    pub content_length: Option<u64>,
+}
+
+impl DynamicResourceMeta {
+    #[must_use]
+    pub fn ok(mime_type: impl Into<String>, content_length: Option<u64>) -> Self {
+        Self {
+            status_code: 200,
+            mime_type: mime_type.into(),
+            headers: Vec::new(),
+            content_length,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CustomSchemeValidationError> {
+        if !(100..=599).contains(&self.status_code) {
+            return Err(CustomSchemeValidationError::InvalidStatusCode);
+        }
+        if !validate_mime_type(&self.mime_type) {
+            return Err(CustomSchemeValidationError::InvalidMimeType);
+        }
+        if self.headers.len() > MAX_DYNAMIC_STREAM_HEADERS {
+            return Err(CustomSchemeValidationError::InvalidHeader);
+        }
+        for (name, value) in &self.headers {
+            if !validate_intercept_header(name, value) {
+                return Err(CustomSchemeValidationError::InvalidHeader);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for DynamicResourceMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicResourceMeta")
+            .field("status_code", &self.status_code)
+            .field("mime_type", &self.mime_type)
+            .field("header_count", &self.headers.len())
+            .field("content_length", &self.content_length)
+            .finish()
+    }
+}
+
+/// Pull-based streaming response body for dynamic custom schemes and
+/// [`ResourceInterceptor::stream_response`].
+/// Error returned by [`DynamicResourceStream::read_chunk`] when a stream aborts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicStreamError {
+    ReadFailed,
+}
+
+impl fmt::Display for DynamicStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("dynamic resource stream read failed")
+    }
+}
+
+impl std::error::Error for DynamicStreamError {}
+
+pub trait DynamicResourceStream: Send {
+    fn meta(&self) -> DynamicResourceMeta;
+    /// Reads the next chunk into `out`. Returns `Ok(0)` on clean EOF.
+    fn read_chunk(&mut self, out: &mut [u8]) -> Result<usize, DynamicStreamError>;
+    fn cancel(&mut self) {}
+}
+
+/// Dynamic scheme handler producing streaming responses for a registered custom scheme.
+pub trait DynamicSchemeHandler: Send + Sync {
+    fn open(&self, request: &DynamicSchemeRequest) -> Option<Box<dyn DynamicResourceStream>>;
+}
+
+#[derive(Clone)]
 pub enum SchemeAssetSource {
     Memory(BTreeMap<String, MemoryAsset>),
     Directory { root: PathBuf, default_page: String },
+    Dynamic(Arc<dyn DynamicSchemeHandler>),
 }
+
+impl fmt::Debug for SchemeAssetSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Memory(map) => f.debug_tuple("Memory").field(map).finish(),
+            Self::Directory { root, default_page } => f
+                .debug_struct("Directory")
+                .field("root", root)
+                .field("default_page", default_page)
+                .finish(),
+            Self::Dynamic(_) => f.write_str("Dynamic(<handler>)"),
+        }
+    }
+}
+
+impl PartialEq for SchemeAssetSource {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Memory(a), Self::Memory(b)) => a == b,
+            (
+                Self::Directory {
+                    root: r1,
+                    default_page: d1,
+                },
+                Self::Directory {
+                    root: r2,
+                    default_page: d2,
+                },
+            ) => r1 == r2 && d1 == d2,
+            (Self::Dynamic(a), Self::Dynamic(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SchemeAssetSource {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomSchemeConfig {
@@ -238,12 +479,104 @@ pub struct ProfileSchemeBinding {
     pub source: SchemeAssetSource,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Resource category matching CEF `cef_resource_type_t`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InterceptResourceType {
+    MainFrame,
+    SubFrame,
+    Stylesheet,
+    Script,
+    Image,
+    FontResource,
+    SubResource,
+    Object,
+    Media,
+    Worker,
+    SharedWorker,
+    Prefetch,
+    Favicon,
+    Xhr,
+    Ping,
+    ServiceWorker,
+    CspReport,
+    PluginResource,
+    NavigationPreloadMainFrame,
+    NavigationPreloadSubFrame,
+    #[default]
+    Unknown,
+}
+
+/// File reference attached to a multipart or file-backed POST/PUT upload
+/// (`CEF_POSTDATAELEMENT_TYPE_FILE`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct UploadedFileRef {
+    pub path: PathBuf,
+    pub size_bytes: Option<u64>,
+}
+
+impl fmt::Debug for UploadedFileRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadedFileRef")
+            .field("path", &"<redacted>")
+            .field("size_bytes", &self.size_bytes)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct InterceptRequest {
     pub url: String,
     pub method: String,
     pub is_main_frame: bool,
     pub post_body: Option<Vec<u8>>,
+    /// True when the raw `BYTES` upload payload exceeded `MAX_INTERCEPT_POST_BODY_BYTES`.
+    pub post_body_truncated: bool,
+    /// Total observed size across `BYTES` upload elements (including bytes beyond the cap).
+    pub post_body_total_bytes: Option<u64>,
+    /// File-backed upload elements (`PostdataelementType::FILE`), e.g. multipart `<input type="file">`.
+    pub uploaded_files: Vec<UploadedFileRef>,
+    /// Bounded snapshot of outbound request headers.
+    pub headers: Vec<(String, String)>,
+    pub referrer_url: Option<String>,
+    pub resource_type: InterceptResourceType,
+    pub frame_id: Option<String>,
+}
+
+impl InterceptRequest {
+    #[must_use]
+    pub fn new(url: impl Into<String>, method: impl Into<String>, is_main_frame: bool) -> Self {
+        Self {
+            url: url.into(),
+            method: method.into(),
+            is_main_frame,
+            post_body: None,
+            post_body_truncated: false,
+            post_body_total_bytes: None,
+            uploaded_files: Vec::new(),
+            headers: Vec::new(),
+            referrer_url: None,
+            resource_type: InterceptResourceType::Unknown,
+            frame_id: None,
+        }
+    }
+}
+
+impl fmt::Debug for InterceptRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InterceptRequest")
+            .field("url", &self.url)
+            .field("method", &self.method)
+            .field("is_main_frame", &self.is_main_frame)
+            .field("post_body_bytes", &self.post_body.as_ref().map(Vec::len))
+            .field("post_body_truncated", &self.post_body_truncated)
+            .field("post_body_total_bytes", &self.post_body_total_bytes)
+            .field("uploaded_file_count", &self.uploaded_files.len())
+            .field("header_count", &self.headers.len())
+            .field("has_referrer", &self.referrer_url.is_some())
+            .field("resource_type", &self.resource_type)
+            .field("frame_id", &self.frame_id)
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -251,12 +584,21 @@ pub enum InterceptAction {
     Continue,
     Cancel,
     AddHeaders(Vec<(String, String)>),
+    /// Sets/overwrites `set` headers and removes `remove` header names (case-insensitive).
+    ModifyHeaders {
+        set: Vec<(String, String)>,
+        remove: Vec<String>,
+    },
+    /// Rewrites the outbound request URL (subject to `TrustedContentPolicy`).
+    Redirect(String),
     Respond {
         status_code: u16,
         mime_type: String,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     },
+    /// Delegates response generation to [`ResourceInterceptor::stream_response`].
+    Stream,
 }
 
 impl fmt::Debug for InterceptAction {
@@ -268,6 +610,12 @@ impl fmt::Debug for InterceptAction {
                 .debug_struct("AddHeaders")
                 .field("count", &h.len())
                 .finish(),
+            Self::ModifyHeaders { set, remove } => f
+                .debug_struct("ModifyHeaders")
+                .field("set_count", &set.len())
+                .field("remove_count", &remove.len())
+                .finish(),
+            Self::Redirect(url) => f.debug_tuple("Redirect").field(url).finish(),
             Self::Respond {
                 status_code,
                 mime_type,
@@ -280,6 +628,7 @@ impl fmt::Debug for InterceptAction {
                 .field("header_count", &headers.len())
                 .field("body_bytes", &body.len())
                 .finish(),
+            Self::Stream => f.write_str("Stream"),
         }
     }
 }
@@ -307,6 +656,14 @@ pub trait ResponseBodyFilter: Send + Sync {
 pub trait ResourceInterceptor: Send + Sync {
     fn intercept(&self, request: &InterceptRequest) -> InterceptAction;
 
+    /// Invoked when [`Self::intercept`] returns [`InterceptAction::Stream`].
+    fn stream_response(
+        &self,
+        _request: &InterceptRequest,
+    ) -> Option<Box<dyn DynamicResourceStream>> {
+        None
+    }
+
     fn response_filter(
         &self,
         _info: &crate::contracts::ResourceResponseInfo,
@@ -319,13 +676,9 @@ pub trait ResourceInterceptor: Send + Sync {
     fn on_resource_load_complete(&self, _info: &crate::contracts::ResourceLoadCompleteInfo) {}
 }
 
-pub fn validate_intercept_header(name: &str, value: &str) -> bool {
+pub fn validate_intercept_header_name(name: &str) -> bool {
     let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.len() != name.len()
-        || name.len() > MAX_HEADER_NAME_BYTES
-        || value.len() > MAX_HEADER_VALUE_BYTES
-    {
+    if trimmed.is_empty() || trimmed.len() != name.len() || name.len() > MAX_HEADER_NAME_BYTES {
         return false;
     }
     if !name
@@ -334,11 +687,8 @@ pub fn validate_intercept_header(name: &str, value: &str) -> bool {
     {
         return false;
     }
-    if value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
-        return false;
-    }
     let lower = name.to_ascii_lowercase();
-    if matches!(
+    !(matches!(
         lower.as_str(),
         "host"
             | "content-length"
@@ -355,8 +705,14 @@ pub fn validate_intercept_header(name: &str, value: &str) -> bool {
             | "te"
             | "trailer"
     ) || lower.starts_with("proxy-")
-        || lower.starts_with("sec-")
-    {
+        || lower.starts_with("sec-"))
+}
+
+pub fn validate_intercept_header(name: &str, value: &str) -> bool {
+    if !validate_intercept_header_name(name) || value.len() > MAX_HEADER_VALUE_BYTES {
+        return false;
+    }
+    if value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
         return false;
     }
     true
@@ -493,6 +849,7 @@ pub fn validate_scheme_asset_source(
             }
             Ok(())
         }
+        SchemeAssetSource::Dynamic(_) => Ok(()),
     }
 }
 
@@ -680,5 +1037,113 @@ mod tests {
             );
         }
         assert!(!validate_intercept_header("X-Ok", "bad\r\nvalue"));
+    }
+
+    #[test]
+    fn http_range_parser_handles_exact_open_suffix_clamping_and_416() {
+        assert_eq!(
+            parse_http_range_header("bytes=0-9", 100),
+            RangeParseOutcome::Satisfiable(ResolvedByteRange {
+                start: 0,
+                end_inclusive: 9,
+                total_len: 100,
+            })
+        );
+        if let RangeParseOutcome::Satisfiable(r) = parse_http_range_header("bytes=50-500", 100) {
+            assert_eq!(r.start, 50);
+            assert_eq!(r.end_inclusive, 99);
+            assert_eq!(r.content_length(), 50);
+            assert_eq!(r.content_range_header(), "bytes 50-99/100");
+        } else {
+            panic!("expected clamped satisfiable range");
+        }
+        assert_eq!(
+            parse_http_range_header("bytes=90-", 100),
+            RangeParseOutcome::Satisfiable(ResolvedByteRange {
+                start: 90,
+                end_inclusive: 99,
+                total_len: 100,
+            })
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=-15", 100),
+            RangeParseOutcome::Satisfiable(ResolvedByteRange {
+                start: 85,
+                end_inclusive: 99,
+                total_len: 100,
+            })
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=-500", 100),
+            RangeParseOutcome::Satisfiable(ResolvedByteRange {
+                start: 0,
+                end_inclusive: 99,
+                total_len: 100,
+            })
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=100-120", 100),
+            RangeParseOutcome::Unsatisfiable { total_len: 100 }
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=-0", 100),
+            RangeParseOutcome::Unsatisfiable { total_len: 100 }
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=0-0", 0),
+            RangeParseOutcome::Unsatisfiable { total_len: 0 }
+        );
+        assert_eq!(
+            parse_http_range_header("items=0-5", 100),
+            RangeParseOutcome::None
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=0-1, 2-3", 100),
+            RangeParseOutcome::None
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=10-5", 100),
+            RangeParseOutcome::None
+        );
+    }
+
+    #[test]
+    fn intercept_request_and_uploaded_file_debug_redact_sensitive_values() {
+        let mut req = InterceptRequest::new("https://example.invalid/upload", "POST", false);
+        req.post_body = Some(b"TOP_SECRET_BODY".to_vec());
+        req.post_body_truncated = true;
+        req.post_body_total_bytes = Some(1024 * 1024);
+        req.headers
+            .push(("X-Secret".into(), "SUPER_SECRET_TOKEN".into()));
+        req.uploaded_files.push(UploadedFileRef {
+            path: PathBuf::from("C:\\Users\\alice\\private.txt"),
+            size_bytes: Some(42),
+        });
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("TOP_SECRET_BODY"));
+        assert!(!dbg.contains("SUPER_SECRET_TOKEN"));
+        assert!(!dbg.contains("private.txt"));
+        let file_dbg = format!("{:?}", req.uploaded_files[0]);
+        assert!(!file_dbg.contains("private.txt"));
+    }
+
+    #[test]
+    fn dynamic_resource_meta_validates_bounds_and_headers() {
+        let ok = DynamicResourceMeta::ok("video/mp4", Some(1024));
+        assert_eq!(ok.validate(), Ok(()));
+
+        let mut bad_status = ok.clone();
+        bad_status.status_code = 99;
+        assert_eq!(
+            bad_status.validate(),
+            Err(CustomSchemeValidationError::InvalidStatusCode)
+        );
+
+        let mut bad_hdr = ok.clone();
+        bad_hdr.headers.push(("Set-Cookie".into(), "a=b".into()));
+        assert_eq!(
+            bad_hdr.validate(),
+            Err(CustomSchemeValidationError::InvalidHeader)
+        );
     }
 }

@@ -109,7 +109,7 @@ impl PdfExportRegistry {
     pub(crate) fn reserve(
         &self,
         browser: BrowserId,
-        destination: &PathBuf,
+        destination: &std::path::Path,
         options: &PdfExportOptions,
         forbidden_roots: &[PathBuf],
     ) -> Result<(PathBuf, PdfExportTicket), HostCapabilityError> {
@@ -146,6 +146,7 @@ impl PdfExportRegistry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_print_to_pdf(
         &self,
         on_ui: bool,

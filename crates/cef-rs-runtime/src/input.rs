@@ -109,6 +109,7 @@ impl NativeInput {
         self.executed = self.executed.saturating_add(1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dispatch_mouse_wheel_raw(
         &mut self,
         x: i32,

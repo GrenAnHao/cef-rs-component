@@ -177,11 +177,11 @@ impl NativeAuxiliaries {
         });
         let inserted = {
             let mut rows = self.lock();
-            if rows.contains_key(&id.owner) {
-                false
-            } else {
-                rows.insert(id.owner, resource.clone());
+            if let std::collections::btree_map::Entry::Vacant(e) = rows.entry(id.owner) {
+                e.insert(resource.clone());
                 true
+            } else {
+                false
             }
         };
         if !inserted {

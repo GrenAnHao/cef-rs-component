@@ -458,17 +458,21 @@ pub(super) fn is_ux_event(event: &BrowserEvent) -> bool {
 }
 
 pub(super) fn should_buffer_view_event(event: &BrowserEvent) -> bool {
-    !matches!(
-        event,
+    match event {
+        BrowserEvent::CaptureFailed(EngineError::Capture {
+            kind: cef_rs_core::ports::CaptureFailureKind::DeviceRemoved,
+            ..
+        }) => true,
         BrowserEvent::StartOutboundDrag(_)
-            | BrowserEvent::OutboundDragCursorChanged(_)
-            | BrowserEvent::JsMessageReceived { .. }
-            | BrowserEvent::EvalCompleted { .. }
-            | BrowserEvent::AccessibilityTreeUpdated { .. }
-            | BrowserEvent::CaptureFailed(_)
-            | BrowserEvent::PopupRequested(_)
-            | BrowserEvent::FocusTaken { .. }
-            | BrowserEvent::HostShortcutTriggered { .. }
-            | BrowserEvent::AddressChanged(_)
-    )
+        | BrowserEvent::OutboundDragCursorChanged(_)
+        | BrowserEvent::JsMessageReceived { .. }
+        | BrowserEvent::EvalCompleted { .. }
+        | BrowserEvent::AccessibilityTreeUpdated { .. }
+        | BrowserEvent::CaptureFailed(_)
+        | BrowserEvent::PopupRequested(_)
+        | BrowserEvent::FocusTaken { .. }
+        | BrowserEvent::HostShortcutTriggered { .. }
+        | BrowserEvent::AddressChanged(_) => false,
+        _ => true,
+    }
 }

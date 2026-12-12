@@ -299,6 +299,7 @@ pub(crate) struct UiRegistry {
     view_events: Mutex<BTreeMap<BrowserId, ViewEventBuffer>>,
     js_messages_dropped: AtomicU64,
     audit: Arc<NativeAudit>,
+    diagnostics: Mutex<Option<Arc<dyn cef_rs_core::ports::DiagnosticsSink>>>,
     windowless_rendering_enabled: AtomicBool,
     target_adapter_luid: Mutex<Option<(i32, u32)>>,
 }

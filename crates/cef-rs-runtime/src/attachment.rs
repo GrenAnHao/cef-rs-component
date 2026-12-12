@@ -38,8 +38,10 @@ pub(crate) struct ReplyOnce<T: Send + 'static> {
     inner: Arc<ReplyOnceInner<T>>,
 }
 
+type ReplyCallback<T> = Box<dyn FnOnce(T) + Send>;
+
 struct ReplyOnceInner<T: Send + 'static> {
-    cb: Mutex<Option<Box<dyn FnOnce(T) + Send>>>,
+    cb: Mutex<Option<ReplyCallback<T>>>,
     on_drop: fn() -> T,
 }
 

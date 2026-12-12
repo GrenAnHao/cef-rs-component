@@ -346,6 +346,12 @@ pub(crate) enum TaskPayload {
     CancelDownload {
         id: cef_rs_core::host_capabilities::DownloadId,
     },
+    PauseDownload {
+        id: cef_rs_core::host_capabilities::DownloadId,
+    },
+    ResumeDownload {
+        id: cef_rs_core::host_capabilities::DownloadId,
+    },
     ResolveFileDialog {
         id: cef_rs_core::host_capabilities::HostRequestId,
         decision: cef_rs_core::host_capabilities::FileDialogDecision,
@@ -393,6 +399,11 @@ pub(crate) enum TaskPayload {
         handle: ProfileHandle,
         name: String,
         value: cef_rs_core::host_capabilities::PreferenceValue,
+    },
+    SetProfileProxy {
+        request_id: cef_rs_core::host_capabilities::CookieRequestId,
+        handle: ProfileHandle,
+        proxy: cef_rs_core::host_capabilities::ProxyConfig,
     },
     PrintToPdf {
         id: cef_rs_core::host_capabilities::PdfExportId,
@@ -652,6 +663,7 @@ impl Executor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         #[cfg(not(test))]
+        #[allow(clippy::type_complexity)]
         let injected: Option<Arc<dyn Fn(&TaskPayload) -> bool + Send + Sync>> = None;
         self.post_with(
             payload,
@@ -1044,11 +1056,10 @@ wrap_task! {
             let Some(payload) = payload else { return };
             #[cfg(feature = "test-support")]
             let (id, payload) = payload;
-            if !matches!(payload, TaskPayload::ProfilePolicyIoBarrier { .. }) {
-                if let Ok(mut observed) = self.ui_thread.lock() && observed.is_none() {
+            if !matches!(payload, TaskPayload::ProfilePolicyIoBarrier { .. })
+                && let Ok(mut observed) = self.ui_thread.lock() && observed.is_none() {
                     *observed = Some(current_thread_id());
                 }
-            }
             if let Some(registry) = self.registry.upgrade() {
                 registry.execute(payload, #[cfg(feature = "test-support")] id);
             }

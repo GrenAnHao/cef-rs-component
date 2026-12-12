@@ -448,10 +448,10 @@ impl UiRegistry {
                 }
             }
             TaskPayload::ProfilePolicyIoBarrier { handle } => {
-                if currently_on(ThreadId::IO) != 0 {
-                    if let Some(profiles) = self.profiles() {
-                        profiles.policy_io_ready(handle);
-                    }
+                if currently_on(ThreadId::IO) != 0
+                    && let Some(profiles) = self.profiles()
+                {
+                    profiles.policy_io_ready(handle);
                 }
             }
             TaskPayload::ProfilePolicyReady { handle } => {
@@ -758,10 +758,8 @@ impl UiRegistry {
                 witness.complete(result);
             }
             TaskPayload::MenuReply(ticket) => {
-                if on_ui {
-                    if let Some((work, response)) = self.menus.take_reply(ticket) {
-                        self.perform_menu_reply(work, response);
-                    }
+                if on_ui && let Some((work, response)) = self.menus.take_reply(ticket) {
+                    self.perform_menu_reply(work, response);
                 }
             }
             TaskPayload::RetireMenuBinding { browser, serial } => {
@@ -774,10 +772,9 @@ impl UiRegistry {
                         .menu_bridge
                         .get(browser)
                         .is_some_and(|b| b.serial == serial)
+                    && let Some(work) = self.menus.take_browser(browser)
                 {
-                    if let Some(work) = self.menus.take_browser(browser) {
-                        work.cancel(&self.audit);
-                    }
+                    work.cancel(&self.audit);
                 }
             }
             #[cfg(feature = "test-support")]
@@ -909,6 +906,16 @@ impl UiRegistry {
                     self.host_requests.resolve_cancel_download(id, &self.audit);
                 }
             }
+            TaskPayload::PauseDownload { id } => {
+                if on_ui {
+                    self.host_requests.resolve_pause_download(id, &self.audit);
+                }
+            }
+            TaskPayload::ResumeDownload { id } => {
+                if on_ui {
+                    self.host_requests.resolve_resume_download(id, &self.audit);
+                }
+            }
             TaskPayload::ResolveFileDialog { id, decision } => {
                 if on_ui {
                     self.host_requests
@@ -981,6 +988,15 @@ impl UiRegistry {
             } => {
                 if let Some(cookies) = self.profile_cookies.get().and_then(Weak::upgrade) {
                     cookies.run_set_preference(on_ui, request_id, handle, name, value);
+                }
+            }
+            TaskPayload::SetProfileProxy {
+                request_id,
+                handle,
+                proxy,
+            } => {
+                if let Some(cookies) = self.profile_cookies.get().and_then(Weak::upgrade) {
+                    cookies.run_set_proxy(on_ui, request_id, handle, proxy);
                 }
             }
             TaskPayload::PrintToPdf {

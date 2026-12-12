@@ -736,7 +736,9 @@ mod windows {
                 | BrowserEvent::FocusedNodeChanged(_)
                 | BrowserEvent::UncaughtJsException(_)
                 | BrowserEvent::ResourceResponseObserved(_)
-                | BrowserEvent::ResourceLoadCompleted(_) => None,
+                | BrowserEvent::ResourceLoadCompleted(_)
+                | BrowserEvent::GpuCaptureRecovered
+                | BrowserEvent::GpuCaptureRecoveryFailed { .. } => None,
                 BrowserEvent::CloseCancelled => {
                     state.record_error("unexpected CloseCancelled event");
                     None

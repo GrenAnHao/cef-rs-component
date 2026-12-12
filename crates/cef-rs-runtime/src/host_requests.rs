@@ -35,10 +35,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn mark_bounded<K: Ord + Copy>(set: &mut BTreeSet<K>, key: K, cap: usize) {
-    if set.len() >= cap.max(1) {
-        if let Some(oldest) = set.first().copied() {
-            set.remove(&oldest);
-        }
+    if set.len() >= cap.max(1)
+        && let Some(oldest) = set.first().copied()
+    {
+        set.remove(&oldest);
     }
     set.insert(key);
 }
@@ -597,6 +597,27 @@ impl HostRequestManager {
         Ok(())
     }
 
+    pub(crate) fn claim_pause_or_resume_download(
+        &self,
+        id: DownloadId,
+    ) -> Result<(), HostCapabilityError> {
+        let book = lock(&self.downloads);
+        let Some(entry) = book.entries.get(&id) else {
+            return if book.retired.contains(&id) {
+                Err(HostCapabilityError::AlreadyConsumed)
+            } else {
+                Err(HostCapabilityError::UnknownOrStaleToken)
+            };
+        };
+        if entry.cancel_requested {
+            return Err(HostCapabilityError::Cancelled);
+        }
+        if !entry.confirmed && !entry.confirm_claimed {
+            return Err(HostCapabilityError::NotReady);
+        }
+        Ok(())
+    }
+
     pub(crate) fn claim_file_dialog(
         &self,
         id: HostRequestId,
@@ -630,10 +651,9 @@ impl HostRequestManager {
                     certificate_index: Some(idx),
                 },
             ) = (reply, decision)
+                && idx >= certs.len()
             {
-                if idx >= certs.len() {
-                    return Err(HostCapabilityError::InvalidPreferenceValue);
-                }
+                return Err(HostCapabilityError::InvalidPreferenceValue);
             }
             Ok(())
         })
@@ -723,6 +743,34 @@ impl HostRequestManager {
         }
         #[cfg(not(test))]
         let _ = test_cb;
+    }
+
+    pub(crate) fn resolve_pause_download(&self, id: DownloadId, audit: &NativeAudit) {
+        let item_cb = {
+            let book = lock(&self.downloads);
+            book.entries
+                .get(&id)
+                .filter(|entry| !entry.cancel_requested)
+                .and_then(|entry| entry.item_callback.clone())
+        };
+        if let Some(cb) = item_cb {
+            audit.record();
+            cb.pause();
+        }
+    }
+
+    pub(crate) fn resolve_resume_download(&self, id: DownloadId, audit: &NativeAudit) {
+        let item_cb = {
+            let book = lock(&self.downloads);
+            book.entries
+                .get(&id)
+                .filter(|entry| !entry.cancel_requested)
+                .and_then(|entry| entry.item_callback.clone())
+        };
+        if let Some(cb) = item_cb {
+            audit.record();
+            cb.resume();
+        }
     }
 
     pub(crate) fn resolve_file_dialog(

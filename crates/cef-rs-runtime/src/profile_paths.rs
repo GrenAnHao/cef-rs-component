@@ -159,6 +159,7 @@ impl RootLease {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .share_mode(0)
             .custom_flags(0x0020_0000)
             .open(&path)

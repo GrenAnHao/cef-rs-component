@@ -136,7 +136,7 @@ impl NativeCursorData {
             return None;
         }
         // Win32 CreateBitmap 1-bit masks require word-aligned (16-pixel / 2-byte) row stride.
-        let stride = ((width as usize + 15) / 16) * 2;
+        let stride = (width as usize).div_ceil(16) * 2;
         let expected = stride.checked_mul(height as usize)?;
         if and_mask.len() != expected || xor_mask.len() != expected {
             return None;

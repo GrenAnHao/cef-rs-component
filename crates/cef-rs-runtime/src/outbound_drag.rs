@@ -247,6 +247,7 @@ impl OutboundDragManager {
         Ok(started)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_osr(
         &self,
         browser: BrowserId,
