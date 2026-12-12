@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * *'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -36,16 +39,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run core tests
         run: cargo test --locked -p cef-rs-core
-      - name: Check cef-rs-ui
-        run: cargo check --locked -p cef-rs-ui
-      - name: Check cef-rs-component
-        run: cargo check --locked -p cef-rs-component
+      - name: Check cef-rs-ui & cef-rs-component
+        run: |
+          cargo check --locked -p cef-rs-ui
+          cargo check --locked -p cef-rs-component
+      - name: Clippy (cross-platform crates)
+        run: cargo clippy --locked -p cef-rs-core -p cef-rs-ui -p cef-rs-component -- -D warnings
 
   windows-msvc:
-    name: Windows x64 MSVC Checks & Unit Tests
+    name: Windows x64 MSVC Checks, Clippy & Integration Tests
     runs-on: windows-latest
     defaults:
       run:
@@ -59,6 +66,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-directories: |
@@ -83,7 +91,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path C:\cef | Out-Null
           export-cef-dir --force C:\cef\156.0.31_windows_x86_64
 
-      - name: Check workspace and run Windows unit tests
+      - name: Check workspace, clippy, and run Windows unit + integration tests
         env:
           CEF_PATH: C:\cef\156.0.31_windows_x86_64
         run: |
@@ -96,11 +104,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo check --locked --target x86_64-pc-windows-msvc -p cef-rs-runtime --features test-support --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --workspace --target x86_64-pc-windows-msvc -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-core
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-ui
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-runtime --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-runtime --tests --features test-support
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-helper --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run live CEF software probes
+        env:
+          CEF_PATH: C:\cef\156.0.31_windows_x86_64
+          POC_TARGET_DIR: C:\t
+          CEF_RS_DISABLE_GPU: swiftshader
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          pwsh -NoProfile -File scripts/run-probes-ci.ps1 -CefPath $env:CEF_PATH -ReportDir "$env:RUNNER_TEMP\probe-reports"
+
+      - name: Upload probe reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cef-rs-component-probe-reports
+          path: ${{ runner.temp }}\probe-reports\*.json
+          if-no-files-found: ignore
