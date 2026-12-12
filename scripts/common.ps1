@@ -120,7 +120,7 @@ function Copy-CefRuntime {
 # CMake's object-name shortening. A normal target\ tree under a deep checkout
 # pushes the /Fo path past MAX_PATH and cl.exe fails with C1083 / "无法打开编译器
 # 生成的文件: ''". Keep cargo intermediates and packaged outputs on a short
-# path under E:\cargo-target\gpui-cef-poc. Override cargo intermediates with
+# path under E:\cargo-target\cef-rs-component. Override cargo intermediates with
 # -TargetDir or POC_TARGET_DIR; an explicit path, including C: or D:, is honored.
 # Bundles, validation evidence and test scratch dirs use the layout root
 # (optional POC_OUTPUT_ROOT), not the project tree and not the user %TEMP%.
@@ -177,7 +177,15 @@ function Resolve-PocTempDir {
 }
 
 function Resolve-CheckOutputDir {
-    return Join-Path (Resolve-PocLayoutRoot) 'check'
+    if ($env:POC_OUTPUT_ROOT) {
+        return Join-Path (Resolve-PocLayoutRoot) 'check'
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($PocRoot.ToLowerInvariant())
+        $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').Substring(0, 8).ToLowerInvariant()
+        return Join-Path (Resolve-PocLayoutRoot) "check-$hash"
+    } finally { $sha.Dispose() }
 }
 
 function New-PocDirectory([string]$Path) {

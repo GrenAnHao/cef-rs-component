@@ -16,13 +16,14 @@ try {
     rustc --edition 2024 --crate-name cef_rs_core --crate-type lib crates/cef-rs-core/src/lib.rs -o $coreLib
     if ($LASTEXITCODE -ne 0) { throw "Core library compilation failed" }
     $checks = @(
-        @{ Source = "crates/cef-rs-core/src/lib.rs"; Exe = (Join-Path $checkOut "core-state-tests.exe") },
-        @{ Source = "crates/cef-rs-core/tests/contracts.rs"; Exe = (Join-Path $checkOut "core-contract-tests.exe") },
-        @{ Source = "crates/cef-rs-core/tests/invariants.rs"; Exe = (Join-Path $checkOut "core-invariant-tests.exe") },
-        @{ Source = "crates/cef-rs-core/tests/profiles.rs"; Exe = (Join-Path $checkOut "core-profile-tests.exe") },
-        @{ Source = "crates/cef-rs-core/tests/closing.rs"; Exe = (Join-Path $checkOut "core-closing-tests.exe") },
-        @{ Source = "crates/cef-rs-core/tests/shutdown.rs"; Exe = (Join-Path $checkOut "core-shutdown-tests.exe") }
+        @{ Source = "crates/cef-rs-core/src/lib.rs"; Exe = (Join-Path $checkOut "core-state-tests.exe") }
     )
+    foreach ($testFile in (Get-ChildItem (Join-Path (Split-Path -Parent $PSScriptRoot) "crates/cef-rs-core/tests") -Filter *.rs | Sort-Object Name)) {
+        $checks += @{
+            Source = "crates/cef-rs-core/tests/$($testFile.Name)"
+            Exe = (Join-Path $checkOut "core-test-$($testFile.BaseName).exe")
+        }
+    }
     foreach ($check in $checks) {
         rustc --edition 2024 --test $check.Source --extern cef_rs_core=$coreLib -o $check.Exe
         if ($LASTEXITCODE -ne 0) { throw "Test compilation failed: $($check.Source)" }

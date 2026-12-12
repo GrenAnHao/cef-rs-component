@@ -43,11 +43,21 @@ def make_minimal_passing_tree(base: Path) -> Path:
     for lf in lint_mod.EXPECTED_LOCKFILES:
         (base / lf).write_text("# lock\n", encoding="utf-8")
     for c in ("core", "runtime", "helper", "ui", "component"):
-        (base / "crates" / f"cef-rs-{c}" / "Cargo.toml").write_text(f'[package]\nname = "cef-rs-{c}"\nversion = "0.1.0"\n', encoding="utf-8")
+        (base / "crates" / f"cef-rs-{c}" / "Cargo.toml").write_text(
+            f'[package]\nname = "cef-rs-{c}"\nversion = "0.1.0"\npublish = false\n',
+            encoding="utf-8",
+        )
     (base / "crates" / "cef-rs-core" / "scripts" / "cargo-run.ps1").write_text('& (Join-Path $PSScriptRoot "../../../scripts/cargo-run.ps1") @args\nexit $LASTEXITCODE\n', encoding="utf-8")
     (base / "crates" / "cef-rs-runtime" / "src" / "subprocess.rs").write_text("fn ok() -> [i32; 3] { [156, 0, 31] }\n", encoding="utf-8")
+    (base / "crates" / "cef-rs-runtime" / "src" / "build_stamp.rs").write_text(
+        'pub const CEF_VERSION: &str = "156.0.31";\n'
+        'pub const BINDING_REVISION: &str = "7b6bf84e76e919790bd61df077e29dc4132eb5e2";\n',
+        encoding="utf-8",
+    )
     (base / "crates" / "cef-rs-runtime" / "src" / "lib.rs").write_text('#[cfg(feature = "test-support")]\nmod testing;\n', encoding="utf-8")
+    (base / "crates" / "cef-rs-core" / "src" / "lib.rs").write_text("pub mod contracts;\n", encoding="utf-8")
     (base / "crates" / "cef-rs-component" / "src" / "lib.rs").write_text(
+        'pub use cef_rs_core::{contracts};\n'
         'pub use cef_rs_runtime::{deployment, policy, subprocess};\n'
         '#[cfg(all(target_os = "windows", target_arch = "x86_64"))]\n'
         'pub use cef_rs_runtime::runtime::Runtime;\n',
@@ -112,8 +122,8 @@ def main() -> int:
 
         with tempfile.TemporaryDirectory() as t10:
             r = make_minimal_passing_tree(Path(t10) / "r")
-            (r / "AGENTS.md").write_text("x" * 2600, encoding="utf-8")
-            assert_fails_with(r, "exceeds 2500-byte cap", check_docs=True)
+            (r / "AGENTS.md").write_text("x" * 450, encoding="utf-8")
+            assert_fails_with(r, "exceeds 400-byte cap", check_docs=True)
 
         with tempfile.TemporaryDirectory() as t11:
             r = make_minimal_passing_tree(Path(t11) / "r")
@@ -134,7 +144,54 @@ def main() -> int:
             (r / "crates" / "cef-rs-component" / "src" / "bad.rs").write_text('fn boom() { fast_exit(0); }\n', encoding="utf-8")
             assert_fails_with(r, "fast_exit(")
 
-    print("SELFTEST_LINT_INVARIANTS_OK (11/11 cases passed)")
+        with tempfile.TemporaryDirectory() as t14:
+            r = make_minimal_passing_tree(Path(t14) / "r")
+            (r / "crates" / "cef-rs-ui" / "src" / "bad.rs").write_text("static mut BAD: u32 = 0;\n", encoding="utf-8")
+            assert_fails_with(r, "static mut")
+
+        with tempfile.TemporaryDirectory() as t15:
+            r = make_minimal_passing_tree(Path(t15) / "r")
+            (r / "crates" / "cef-rs-core" / "src" / "bad.rs").write_text("static GLOBAL: u32 = 1;\n", encoding="utf-8")
+            assert_fails_with(r, "global static")
+
+        with tempfile.TemporaryDirectory() as t16:
+            r = make_minimal_passing_tree(Path(t16) / "r")
+            (r / "crates" / "cef-rs-core" / "Cargo.toml").write_text('[package]\nname="cef-rs-core"\npublish = true\n', encoding="utf-8")
+            assert_fails_with(r, "publish = false")
+
+        with tempfile.TemporaryDirectory() as t17:
+            r = make_minimal_passing_tree(Path(t17) / "r")
+            (r / "crates" / "cef-rs-runtime" / "src" / "build_stamp.rs").write_text('pub const CEF_VERSION: &str = "146.0.0";\n', encoding="utf-8")
+            assert_fails_with(r, "build_stamp.rs")
+
+        with tempfile.TemporaryDirectory() as t18:
+            r = make_minimal_passing_tree(Path(t18) / "r")
+            (r / "crates" / "cef-rs-ui" / "Cargo.toml").write_text('[package]\nname="cef-rs-ui"\npublish = false\n[dependencies]\nwinit="0.30"\n', encoding="utf-8")
+            assert_fails_with(r, "must not depend on UI crates")
+
+        with tempfile.TemporaryDirectory() as t19:
+            r = make_minimal_passing_tree(Path(t19) / "r")
+            (r / "AGENTS.md").write_text("E:\\cargo-target\\gpui-cef-poc\\cargo\n", encoding="utf-8")
+            assert_fails_with(r, "gpui-cef-poc", check_docs=True)
+
+        with tempfile.TemporaryDirectory() as t20:
+            r = make_minimal_passing_tree(Path(t20) / "r")
+            (r / "scripts" / "common.ps1").write_text(
+                '$PocRevision = "7b6bf84e76e919790bd61df077e29dc4132eb5e2"\n$PocCefVersion = "156.0.31"\n# gpui-cef-poc\n',
+                encoding="utf-8",
+            )
+            assert_fails_with(r, "gpui-cef-poc")
+
+        with tempfile.TemporaryDirectory() as t21:
+            r = make_minimal_passing_tree(Path(t21) / "r")
+            (r / "crates" / "cef-rs-core" / "src" / "lib.rs").write_text(
+                "pub mod contracts;\npub mod response_filter;\n",
+                encoding="utf-8",
+            )
+            assert_fails_with(r, "response_filter")
+
+    passed = 19
+    print(f"SELFTEST_LINT_INVARIANTS_OK ({passed}/{passed} cases passed)")
     return 0
 
 

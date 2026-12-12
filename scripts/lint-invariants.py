@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tomllib
 
@@ -27,6 +28,19 @@ FORBIDDEN_UI_DEPS = {
     "egui",
     "iced",
     "slint",
+    "winit",
+    "wry",
+    "tauri",
+    "eframe",
+    "dioxus",
+    "gtk",
+    "gtk4",
+    "fltk",
+    "makepad",
+    "druid",
+    "xilem",
+    "vizia",
+    "relm4",
 }
 EXPECTED_DEFAULT_MEMBERS = [
     "crates/cef-rs-core",
@@ -41,6 +55,16 @@ EXPECTED_LOCKFILES = [
 EXPECTED_CEF_VERSION = "156.0.31"
 EXPECTED_CEF_RS_REV = "7b6bf84e76e919790bd61df077e29dc4132eb5e2"
 WINDOWS_CFG_ATTR = '#[cfg(all(target_os = "windows", target_arch = "x86_64"))]'
+AGENTS_MD_MAX_BYTES = 400
+STALE_POC_NEEDLE = "gpui-cef-poc"
+CORE_FACADE_COLLISIONS = {
+    "accessibility",
+    "input",
+    "outbound_drag",
+    "profiles",
+    "runtime",
+    "url_request",
+}
 
 
 def strip_rust_comments_and_strings(src: str, keep_strings: bool = False) -> str:
@@ -193,6 +217,14 @@ def check_pinned_versions(root: Path, errors: list[str]) -> None:
     if "[156, 0, 31]" not in subproc_rs:
         errors.append("crates/cef-rs-runtime/src/subprocess.rs must enforce [156, 0, 31]")
 
+    stamp_path = root / "crates" / "cef-rs-runtime" / "src" / "build_stamp.rs"
+    if stamp_path.is_file():
+        stamp_text = stamp_path.read_text(encoding="utf-8")
+        if EXPECTED_CEF_VERSION not in stamp_text or EXPECTED_CEF_RS_REV not in stamp_text:
+            errors.append(
+                f"crates/cef-rs-runtime/src/build_stamp.rs must pin CEF {EXPECTED_CEF_VERSION} and rev {EXPECTED_CEF_RS_REV}"
+            )
+
 
 def check_workspace_and_deps(root: Path, errors: list[str]) -> None:
     root_toml = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
@@ -221,6 +253,44 @@ def check_workspace_and_deps(root: Path, errors: list[str]) -> None:
         ui_leaks = deps & FORBIDDEN_UI_DEPS
         if ui_leaks:
             errors.append(f"{crate_dir}/Cargo.toml must not depend on UI crates: {sorted(ui_leaks)}")
+
+
+def check_publish_false(root: Path, errors: list[str]) -> None:
+    for crate_dir in EXPECTED_DEFAULT_MEMBERS:
+        manifest_path = root / crate_dir / "Cargo.toml"
+        data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        if data.get("package", {}).get("publish") is not False:
+            errors.append(f"{crate_dir}/Cargo.toml must set `publish = false`")
+
+
+def check_no_static_globals(root: Path, errors: list[str]) -> None:
+    scan_roots = [
+        root / "crates" / "cef-rs-core" / "src",
+        root / "crates" / "cef-rs-runtime" / "src",
+        root / "crates" / "cef-rs-ui" / "src",
+        root / "crates" / "cef-rs-component" / "src",
+    ]
+    static_mut_re = re.compile(r"\bstatic\s+mut\b")
+    core_static_re = re.compile(r"\bstatic\s+([A-Z_][A-Z0-9_]*)\b")
+    for base in scan_roots:
+        if not base.exists():
+            continue
+        is_core = base == root / "crates" / "cef-rs-core" / "src"
+        for rs in sorted(base.rglob("*.rs")):
+            rel = rs.relative_to(root).as_posix()
+            parts = set(rs.relative_to(base).parts)
+            if "bin" in parts or "testing" in parts or "tests" in parts or rs.name in {"tests.rs", "review_tests.rs"}:
+                continue
+            raw = rs.read_text(encoding="utf-8")
+            stripped = strip_cfg_test_blocks(strip_rust_comments_and_strings(raw, keep_strings=False))
+            if static_mut_re.search(stripped):
+                errors.append(f"Library source {rel} must not use `static mut`")
+            if is_core:
+                for m in core_static_re.finditer(stripped):
+                    name = m.group(1)
+                    if rel == "crates/cef-rs-core/src/menu.rs" and name == "EPOCH":
+                        continue
+                    errors.append(f"Core library source {rel} must not define global static `{name}`")
 
 
 def check_no_process_hijack(root: Path, errors: list[str]) -> None:
@@ -307,6 +377,23 @@ def check_component_windows_gating(root: Path, errors: list[str]) -> None:
         errors.append(f"crates/cef-rs-component/src/lib.rs must publicly re-export cross-platform runtime modules {missing_cross}")
 
 
+def check_component_core_reexports(root: Path, errors: list[str]) -> None:
+    core_lib_path = root / "crates" / "cef-rs-core" / "src" / "lib.rs"
+    comp_lib_path = root / "crates" / "cef-rs-component" / "src" / "lib.rs"
+    if not core_lib_path.is_file() or not comp_lib_path.is_file():
+        return
+    core_mods = set(re.findall(r"^pub\s+mod\s+([a-zA-Z0-9_]+)\s*;", core_lib_path.read_text(encoding="utf-8"), re.MULTILINE))
+    comp_text = comp_lib_path.read_text(encoding="utf-8")
+    m = re.search(r"pub\s+use\s+cef_rs_core::\{([^}]+)\};", comp_text, re.DOTALL)
+    reexported = set(re.findall(r"\b([a-zA-Z0-9_]+)\b", m.group(1))) if m else set()
+    expected = core_mods - CORE_FACADE_COLLISIONS
+    missing = sorted(expected - reexported)
+    if missing:
+        errors.append(
+            f"crates/cef-rs-component/src/lib.rs must cross-platform re-export cef_rs_core module(s) {missing}"
+        )
+
+
 def check_lockfiles_and_hygiene(root: Path, errors: list[str]) -> None:
     for lf in EXPECTED_LOCKFILES:
         if not (root / lf).is_file():
@@ -319,6 +406,14 @@ def check_lockfiles_and_hygiene(root: Path, errors: list[str]) -> None:
     for required in ("/target/", "__pycache__/"):
         if required not in gi:
             errors.append(f".gitignore must include {required}")
+    scripts_dir = root / "scripts"
+    if scripts_dir.exists():
+        for sf in sorted(scripts_dir.rglob("*")):
+            if not sf.is_file() or "selftest" in sf.parts or "__pycache__" in sf.parts or sf.name == "lint-invariants.py":
+                continue
+            if STALE_POC_NEEDLE in sf.read_text(encoding="utf-8", errors="replace"):
+                rel = sf.relative_to(root).as_posix()
+                errors.append(f"Stale `{STALE_POC_NEEDLE}` reference in {rel}")
 
 
 def check_docs_hygiene(root: Path, errors: list[str]) -> None:
@@ -328,8 +423,8 @@ def check_docs_hygiene(root: Path, errors: list[str]) -> None:
         errors.append("Nested openspec/openspec/ must not exist")
 
     agents_md = root / "AGENTS.md"
-    if agents_md.is_file() and agents_md.stat().st_size > 2500:
-        errors.append(f"AGENTS.md exceeds 2500-byte cap ({agents_md.stat().st_size} bytes)")
+    if agents_md.is_file() and agents_md.stat().st_size > AGENTS_MD_MAX_BYTES:
+        errors.append(f"AGENTS.md exceeds {AGENTS_MD_MAX_BYTES}-byte cap ({agents_md.stat().st_size} bytes)")
 
     link_re = re.compile(r"\]\(([^)#\s]+)(?:#[^)\s]*)?\)")
     for md in sorted(root.rglob("*.md")):
@@ -337,6 +432,8 @@ def check_docs_hygiene(root: Path, errors: list[str]) -> None:
         if any(part in {".git", ".cef", ".deps", ".cargo-home", ".codegraph", "target"} for part in md.relative_to(root).parts):
             continue
         text = md.read_text(encoding="utf-8", errors="replace")
+        if STALE_POC_NEEDLE in text:
+            errors.append(f"Stale `{STALE_POC_NEEDLE}` reference in {rel}")
         for m in link_re.finditer(text):
             href = m.group(1)
             if href.startswith(("http://", "https://", "mailto:", "file://")):
@@ -346,17 +443,29 @@ def check_docs_hygiene(root: Path, errors: list[str]) -> None:
                 errors.append(f"Broken relative markdown link in {rel}: {href}")
 
 
-def run_checks(root: Path, check_docs: bool = False) -> list[str]:
+def run_checks(root: Path, check_docs: bool = False, check_fmt: bool = False) -> list[str]:
     errors: list[str] = []
     check_pinned_versions(root, errors)
     check_workspace_and_deps(root, errors)
+    check_publish_false(root, errors)
     check_no_process_hijack(root, errors)
+    check_no_static_globals(root, errors)
     check_single_cargo_runner(root, errors)
     check_runtime_testing_isolation(root, errors)
     check_component_windows_gating(root, errors)
+    check_component_core_reexports(root, errors)
     check_lockfiles_and_hygiene(root, errors)
     if check_docs:
         check_docs_hygiene(root, errors)
+    if check_fmt:
+        fmt = subprocess.run(
+            ["cargo", "fmt", "--all", "--", "--check"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+        )
+        if fmt.returncode != 0:
+            errors.append("cargo fmt --all -- --check failed")
     return errors
 
 
@@ -364,9 +473,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Validate repository invariants.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--check-docs", action="store_true", help="Also enforce doc link, AGENTS.md size, and duplicate openspec/.agents checks.")
+    parser.add_argument("--check-fmt", action="store_true", help="Also run `cargo fmt --all -- --check`.")
     args = parser.parse_args()
     root = args.root.resolve()
-    errors = run_checks(root, check_docs=args.check_docs)
+    errors = run_checks(root, check_docs=args.check_docs, check_fmt=args.check_fmt)
     if errors:
         for err in errors:
             print(f"INVARIANT_FAIL: {err}", file=sys.stderr)

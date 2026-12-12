@@ -1,21 +1,27 @@
 use cef_rs_core::{
     contracts::{
         BrowserId, BrowserOptions, BrowserSurfaceMode, CliSwitch, ConfigError, CreateError,
-        MAX_NATIVE_BOUND, MAX_NATIVE_COORD, NativeChildHwndConfig, PixelRect, RuntimeGeneration,
-        RuntimeSettings,
+        MAX_NATIVE_BOUND, MAX_NATIVE_COORD, NativeChildHwndConfig, PixelRect, RuntimeConfig,
+        RuntimeFiles, RuntimeGeneration, RuntimeSettings, ThreadMode,
     },
     custom_schemes::{CustomSchemeConfig, CustomSchemeOptions, InterceptAction, MemoryAsset},
     file_drop::FileDropPaths,
     frame_budget::DEFAULT_CPU_FRAME_BUDGET,
-    host_capabilities::{PopupPolicy, RedactedSecret},
+    host_capabilities::{
+        HostCapabilityError, MAX_CONSUMED_HOST_REQUEST_TOKENS, PopupPolicy, RedactedSecret,
+        SingleUseLedger,
+    },
     js_bridge::{
         EvalError, EvalOutcome, MAX_JS_JSON_DEPTH, MAX_JS_PAYLOAD_BYTES, MAX_JS_SCRIPT_BYTES,
         MAX_PENDING_EVALS_PER_BROWSER,
     },
     outbound_drag::OutboundDragPolicy,
-    ports::SHARED_TEXTURE_SLOT_COUNT,
+    ports::{EngineError, SHARED_TEXTURE_SLOT_COUNT},
     source_view::SourceText,
-    url_request::{UrlRequestMethod, UrlRequestSpec, UrlRequestTarget},
+    url_request::{
+        MAX_URL_REQUEST_TIMEOUT_MS, MIN_URL_REQUEST_TIMEOUT_MS, UrlRequestMethod, UrlRequestSpec,
+        UrlRequestTarget,
+    },
 };
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
@@ -178,4 +184,90 @@ fn custom_scheme_config_constructors_and_asset_redaction_match_contract() {
         body: SENTINEL.as_bytes().to_vec(),
     };
     assert!(!format!("{resp:?}").contains(SENTINEL));
+}
+
+#[test]
+fn url_request_spec_validation_fails_closed_on_malformed_inputs() {
+    let mut bad_url = UrlRequestSpec::get(UrlRequestTarget::DefaultProfile, "https://a.invalid/\n");
+    assert_eq!(bad_url.validate(), Err(EngineError::InvalidRequest));
+    bad_url.url = "   ".into();
+    assert_eq!(bad_url.validate(), Err(EngineError::InvalidRequest));
+
+    let mut bad_header =
+        UrlRequestSpec::get(UrlRequestTarget::DefaultProfile, "https://a.invalid/");
+    bad_header
+        .headers
+        .push(("X-Test".into(), "val\r\ninjected".into()));
+    assert_eq!(bad_header.validate(), Err(EngineError::InvalidRequest));
+
+    let mut get_with_body =
+        UrlRequestSpec::get(UrlRequestTarget::DefaultProfile, "https://a.invalid/");
+    get_with_body.upload_body = Some(b"payload".to_vec());
+    assert_eq!(get_with_body.validate(), Err(EngineError::InvalidRequest));
+
+    let mut head_with_body =
+        UrlRequestSpec::get(UrlRequestTarget::DefaultProfile, "https://a.invalid/");
+    head_with_body.method = UrlRequestMethod::Head;
+    head_with_body.upload_body = Some(b"payload".to_vec());
+    assert_eq!(head_with_body.validate(), Err(EngineError::InvalidRequest));
+
+    let mut zero_resp = UrlRequestSpec::get(UrlRequestTarget::DefaultProfile, "https://a.invalid/");
+    zero_resp.max_response_bytes = 0;
+    assert_eq!(zero_resp.validate(), Err(EngineError::InvalidRequest));
+
+    let mut low_timeout =
+        UrlRequestSpec::get(UrlRequestTarget::DefaultProfile, "https://a.invalid/");
+    low_timeout.timeout_ms = MIN_URL_REQUEST_TIMEOUT_MS - 1;
+    assert_eq!(low_timeout.validate(), Err(EngineError::InvalidRequest));
+
+    let mut high_timeout =
+        UrlRequestSpec::get(UrlRequestTarget::DefaultProfile, "https://a.invalid/");
+    high_timeout.timeout_ms = MAX_URL_REQUEST_TIMEOUT_MS + 1;
+    assert_eq!(high_timeout.validate(), Err(EngineError::InvalidRequest));
+}
+
+#[test]
+fn runtime_config_builder_fails_closed_when_required_fields_are_missing() {
+    assert_eq!(
+        RuntimeConfig::builder().build(),
+        Err(ConfigError::MissingThreadMode)
+    );
+    assert_eq!(
+        RuntimeConfig::builder()
+            .thread_mode(ThreadMode::Threaded)
+            .build(),
+        Err(ConfigError::MissingRuntimeFiles)
+    );
+    let dir = std::env::temp_dir();
+    assert_eq!(
+        RuntimeConfig::builder()
+            .thread_mode(ThreadMode::Threaded)
+            .files(RuntimeFiles {
+                directory: dir.clone(),
+                helper_executable: dir.join("cef-rs-helper.exe"),
+            })
+            .build(),
+        Err(ConfigError::MissingRootCachePath)
+    );
+}
+
+#[test]
+fn single_use_ledger_evicts_consumed_history_at_named_cap() {
+    let mut ledger = SingleUseLedger::new(8);
+    let total = (MAX_CONSUMED_HOST_REQUEST_TOKENS + 16) as u64;
+    for id in 1..=total {
+        ledger.insert(id).unwrap();
+        ledger.take(&id).unwrap();
+    }
+    assert!(ledger.is_empty());
+    // Oldest entries past MAX_CONSUMED_HOST_REQUEST_TOKENS are evicted fail-closed as unknown.
+    assert_eq!(
+        ledger.take(&1),
+        Err(HostCapabilityError::UnknownOrStaleToken)
+    );
+    // Recent entries remain marked AlreadyConsumed.
+    assert_eq!(
+        ledger.take(&total),
+        Err(HostCapabilityError::AlreadyConsumed)
+    );
 }
